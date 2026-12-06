@@ -307,7 +307,7 @@ async function callAI(
   const isClaude = activeModel.startsWith('claude-');
   
   if (isClaude) {
-    return await callClaude(messages, maxTokens, systemContent, useJSON, activeModel);
+        return await callClaude(messages, maxTokens, systemContent, useJSON, temperature, activeModel);
   } else {
     return await callOpenAI(messages, maxTokens, systemContent, useJSON, temperature, activeModel);
   }
