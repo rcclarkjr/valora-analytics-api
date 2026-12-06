@@ -451,7 +451,7 @@ async function callClaude(messages, maxTokens, systemContent, useJSON, temperatu
   
   const textBlock = response.data.content.find(block => block.type === "text");
   if (textBlock === undefined || textBlock.text === "") {
-    throw new Error(`callClaude: ${activeModel} returned no text content`);
+    throw new Error(`callClaude: ${activeModel} returned no text content (stop_reason: ${response.data.stop_reason}, blocks: ${response.data.content.map(b => b.type).join(",")})`);
   }
   const responseText = textBlock.text;
 
