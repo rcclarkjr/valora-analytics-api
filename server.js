@@ -307,7 +307,7 @@ async function callAI(
   const isClaude = activeModel.startsWith('claude-');
   
   if (isClaude) {
-    return await callClaude(messages, maxTokens, systemContent, useJSON, temperature, activeModel);
+    return await callClaude(messages, maxTokens, systemContent, useJSON, activeModel);
   } else {
     return await callOpenAI(messages, maxTokens, systemContent, useJSON, temperature, activeModel);
   }
@@ -360,7 +360,10 @@ async function callOpenAI(messages, maxTokens, systemContent, useJSON, temperatu
     throw error;
   }
   
-  const responseText = response.data.choices[0]?.message?.content || "";
+  const responseText = response.data.choices[0]?.message?.content;
+  if (responseText === undefined || responseText === null || responseText === "") {
+    throw new Error(`callOpenAI: ${activeModel} returned no message content`);
+  }
   
   if (useJSON) {
     try {
@@ -414,8 +417,7 @@ async function callClaude(messages, maxTokens, systemContent, useJSON, temperatu
   const requestBody = {
     model: activeModel,
     messages: claudeMessages,
-    max_tokens: maxTokens,
-    temperature
+    max_tokens: maxTokens
   };
   
   if (systemContent) {
@@ -447,7 +449,11 @@ async function callClaude(messages, maxTokens, systemContent, useJSON, temperatu
     throw error;
   }
   
-  const responseText = response.data.content[0]?.text || "";
+  const textBlock = response.data.content.find(block => block.type === "text");
+  if (textBlock === undefined || textBlock.text === "") {
+    throw new Error(`callClaude: ${activeModel} returned no text content`);
+  }
+  const responseText = textBlock.text;
 
   if (useJSON) {
     try {
