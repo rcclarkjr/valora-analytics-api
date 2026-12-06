@@ -417,7 +417,7 @@ async function callClaude(messages, maxTokens, systemContent, useJSON, temperatu
   const requestBody = {
     model: activeModel,
     messages: claudeMessages,
-    max_tokens: maxTokens
+    max_tokens: maxTokens + 16000
   };
   
   if (systemContent) {
