@@ -306,11 +306,15 @@ async function callAI(
   // Detect if this is Claude or OpenAI
   const isClaude = activeModel.startsWith('claude-');
   
-  if (isClaude) {
-        return await callClaude(messages, maxTokens, systemContent, useJSON, temperature, activeModel);
-  } else {
-    return await callOpenAI(messages, maxTokens, systemContent, useJSON, temperature, activeModel);
-  }
+  const result = isClaude
+    ? await callClaude(messages, maxTokens, systemContent, useJSON, temperature, activeModel)
+    : await callOpenAI(messages, maxTokens, systemContent, useJSON, temperature, activeModel);
+
+  console.log(`===== ${activeModel} RESPONSE START =====`);
+  console.log(typeof result === "string" ? result : JSON.stringify(result, null, 2));
+  console.log(`===== ${activeModel} RESPONSE END =====`);
+
+  return result;
 }
 
 // ====================
