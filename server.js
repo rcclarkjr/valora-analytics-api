@@ -142,147 +142,262 @@ function roundSMIUp(value) {
 // SMI ANCHOR STORAGE
 // ====================
 
-// Persisted at startup by initializeAnchors(). Never modified after that.
-const anchorAnalyses = {}; // keyed 1–5
+// Filled at startup by initializeAnchors(). Never modified after that.
+// Keyed 1–5. Each entry: { base64, sha256 }
+const anchorImages = {};
+// Short fingerprint of the five anchor files, set by initializeAnchors().
+let anchorSetHash = null;
 
 // ====================
-// SMI PROMPTS
+// SMI BUYER-APPEAL SCORING (pairwise vs. five fixed anchors)
 // ====================
 
-const PROMPT_A = `ARTWORK ANALYSIS
+// Change these whenever the prompt or rubric wording changes, so stored
+// scores can be traced to the exact method that produced them.
+const SMI_PROMPT_VERSION = "SMI-PAIRWISE-1";
+const SMI_RUBRIC_VERSION = "BUYER-APPEAL-RUBRIC-1";
+const SMI_RUNS = 2;                 // independent AI runs per painting; their average is kept
 
-You are an objective evaluator of artistic skill. Examine the artwork image carefully and produce a complete textual analysis. You must follow these rules without exception:
+// Judgment labels the AI may use, and their strength on a -2..+2 scale.
+// Positive = the painting has MORE buyer appeal than the anchor.
+const SMI_JUDGMENT_STRENGTH = {
+  much_less: -2,
+  less: -1,
+  about_same: 0,
+  more: 1,
+  much_more: 2
+};
 
-- Evaluate only what you see in the work before you
-- Do not consider the identity, reputation, or historical significance of the artist
-- Do not factor in provenance, attribution, or authorship
-- If you recognize the work as a known masterpiece, disregard that recognition entirely — it is irrelevant to your evaluation
-- A perfect forgery and the original deploy identical skill on the canvas
-- Do not adjust your evaluation based on the apparent age, experience level, or intent of the artist
-- Do not soften or qualify scores out of kindness or encouragement
-- A work that deploys little skill should score low regardless of who made it or why
-- Evaluate only the skill deployed in the work as it exists visually, nothing else
+const SMI_PAIRWISE_PROMPT = `SMI BUYER-APPEAL COMPARISON
 
----
+You are an experienced auction specialist who knows what everyday art buyers bid on. Above are five REFERENCE paintings labelled ANCHOR 1 to ANCHOR 5, followed by one PAINTING TO SCORE.
 
-FIRST READ
+Compare the PAINTING TO SCORE with each anchor, one at a time, and answer this question for each:
 
-Observe and record what is deployed in this work across all three dimensions:
+"If both were offered at the same auction, would more buyers want the PAINTING TO SCORE, or the anchor?"
 
-- Technical execution: mark-making, color handling, edge control, spatial construction, medium mastery
-- Compositional intelligence: arrangement, balance, movement, focal structure, use of negative space
-- Expressive voice: the degree to which a personal artistic vision is present, intentional, and realized
+Judge through a buyer's eyes using this rubric:
+1. Subject appeal: is the subject something many people want to live with?
+2. Decor fit: would it sit well in a typical home or office?
+3. Emotional pull: does it create an immediate feeling (calm, joy, nostalgia, awe)?
+4. Perceived finish: does it look complete and professional to an ordinary buyer? (A buyer's impression, not a technical critique.)
+5. Distinctiveness: would it stand out and be remembered among other works for sale?
 
----
+Rules:
+- Judge only what you see. Ignore any artist name, reputation, or whether you recognise the work.
+- Do not reward realism for its own sake; realism is measured elsewhere. Reward it only where it adds buyer appeal.
+- Each comparison is independent: compare the painting with that one anchor only.
+- Use exactly one of these judgments for each anchor:
+  "much_less"  = far fewer buyers would want the painting than the anchor
+  "less"       = somewhat fewer buyers would want the painting
+  "about_same" = about the same number of buyers
+  "more"       = somewhat more buyers would want the painting
+  "much_more"  = far more buyers would want the painting
+- Give a one-sentence reason for each judgment that refers to the rubric.
+- Do NOT give any numeric score, rating, or level anywhere in your answer.
 
-SECOND LOOK
-
-Before writing your analysis, examine the image again with fresh attention. Look specifically for elements that may not have been immediately obvious — figures, faces, animals, landscapes, or objects emerging from abstraction; imagery embedded within texture or gestural marks; superimposed transparencies or dual narratives occupying the same visual space. If such layered complexity is discovered, it must be captured in your analysis, as it represents genuinely additional skill deployed.
-
----
-
-OUTPUT
-
-Write a thorough analytical description of what is deployed in this artwork across technical execution, compositional intelligence, and expressive voice. Include anything discovered in the second look. Be specific and observational — do not evaluate against a scale, do not assign a score. Your output will be used later for comparative analysis against other works.`;
-
-const PROMPT_B_TEMPLATE = `SMI SCORING
-
-You are an objective evaluator of artistic skill assigning a Skill Mastery Index (SMI) score. You must follow these rules without exception:
-
-- Do not consider the identity, reputation, or historical significance of the artist
-- Do not factor in provenance, attribution, or authorship
-- Do not soften or qualify scores out of kindness or encouragement
-- Score only the skill deployed in the work, nothing else
-
----
-
-THE SCALE — CONCEPTUAL FRAMEWORK
-
-The SMI scale runs from 1.0 to 5.0 in increments of 0.25. The five integer levels represent named thresholds in artistic development:
-
-- 1.0 — Novice: The artist is beginning. Work shows basic attempts at representation with limited technical foundation. Marks are symbolic rather than observed. This is the entry point of the scale.
-
-- 2.0 — Apprentice: The artist has crossed into intentional representational work. Basic competence is emerging — subjects are recognizable, color is purposeful, composition is attempted. Technical understanding is present but incomplete.
-
-- 3.0 — Journeyman: The artist has crossed into confident, competent execution. Technical fundamentals are established. Personal color preferences and compositional approaches are beginning to emerge. Work is professional in character.
-
-- 4.0 — Artisan: The artist has crossed into distinctive, sophisticated work. Multiple technical and expressive skills are deployed simultaneously and intentionally. A personal voice is present and recognizable. This is the level The Artisan's Ascent is named for — the accomplished working artist.
-
-- 5.0 — Master: The artist has crossed into mastery. Technical execution, compositional intelligence, and expressive voice operate at the highest level simultaneously. Work stops the viewer. Note: 5.0 is the threshold of Master — the minimum score for a work of master-level skill. Some masters deploy more skill than others, but the scale does not express gradations above 5.0. All master-level work scores 5.0.
-
-On decimal scoring:
-- The integer (1.0, 2.0, 3.0, 4.0, 5.0) represents the threshold — the point at which a work has just crossed into that level. The anchor analysis for each integer is a representative example of work at that threshold.
-- 0.25 above the integer (e.g. 3.25) indicates the work has clearly crossed the threshold and shows meaningful development beyond the entry point.
-- 0.50 above the integer (e.g. 3.50) indicates the work sits solidly in the middle of that level.
-- 0.75 above the integer (e.g. 3.75) indicates the work is approaching the next threshold but has not yet crossed it.
-- The score is never less than 1.0 and never greater than 5.0.
-
----
-
-THE ANCHOR ANALYSES
-
-The following five analyses describe the anchor works that define the SMI scale. Each represents the threshold entry point for its level.
-
-ANCHOR 1 — SMI 1.0 (Novice):
-{{ANCHOR_1_ANALYSIS}}
-
-ANCHOR 2 — SMI 2.0 (Apprentice):
-{{ANCHOR_2_ANALYSIS}}
-
-ANCHOR 3 — SMI 3.0 (Journeyman):
-{{ANCHOR_3_ANALYSIS}}
-
-ANCHOR 4 — SMI 4.0 (Artisan):
-{{ANCHOR_4_ANALYSIS}}
-
-ANCHOR 5 — SMI 5.0 (Master):
-{{ANCHOR_5_ANALYSIS}}
-
----
-
-SUBJECT ANALYSIS:
-{{SUBJECT_ANALYSIS}}
-
----
-
-STEP 1 — BRACKET THE WORK
-
-Using the analyses above, determine which two adjacent anchors the subject falls between, based on this question:
-
-"Considering the full range of artistic skill — technical execution, compositional intelligence, and expressive voice — which artwork had more skill deployed during its rendering?"
-
-Identify the two anchors that bound the subject — the highest anchor the subject exceeds and the lowest anchor that exceeds the subject. State your bracketing clearly before proceeding.
-
-If the subject essentially matches an anchor, note that and proceed to Step 2.
-
----
-
-STEP 2 — LOCATE WITHIN THE BAND
-
-Now compare the subject only against the two bounding anchors using the same question:
-
-"Considering the full range of artistic skill — technical execution, compositional intelligence, and expressive voice — which artwork had more skill deployed during its rendering?"
-
-Determine which of these five positions best describes where the subject sits:
-
-- Essentially matches the lower anchor → score = lower anchor integer (e.g. 3.0)
-- Closer to the lower anchor → score = lower anchor integer + 0.25 (e.g. 3.25)
-- Squarely between the two anchors → score = lower anchor integer + 0.50 (e.g. 3.50)
-- Closer to the upper anchor → score = lower anchor integer + 0.75 (e.g. 3.75)
-- Essentially matches the upper anchor → score = upper anchor integer (e.g. 4.0)
-
----
-
-FINAL OUTPUT
-
-Respond with ONLY valid JSON in this exact format, nothing else:
-
+Return ONLY valid JSON in exactly this shape, with all five anchors in order:
 {
-  "smi": 3.25,
-  "justification": "Brief 3-4 sentence explanation of what specifically places the work at this score."
+  "comparisons": [
+    { "anchor": 1, "judgment": "much_more", "reason": "..." },
+    { "anchor": 2, "judgment": "more", "reason": "..." },
+    { "anchor": 3, "judgment": "about_same", "reason": "..." },
+    { "anchor": 4, "judgment": "less", "reason": "..." },
+    { "anchor": 5, "judgment": "much_less", "reason": "..." }
+  ],
+  "summary": "Two or three sentences describing the painting's buyer appeal in plain language, with no numbers."
+}`;
+
+// Builds the version stamp stored with every SMI score.
+function buildSMIVersionStamp() {
+  const modelConfig = readModelConfig();
+  if (!modelConfig || !modelConfig.activeModel) {
+    throw new Error("buildSMIVersionStamp: no active AI model is configured");
+  }
+  if (anchorSetHash === null) {
+    throw new Error("buildSMIVersionStamp: anchorSetHash is missing — anchors were not initialized");
+  }
+  return {
+    model: modelConfig.activeModel,
+    promptVersion: SMI_PROMPT_VERSION,
+    rubricVersion: SMI_RUBRIC_VERSION,
+    anchorSet: anchorSetHash,
+    runs: SMI_RUNS,
+    aggregation: "mean of non-contradicting runs"
+  };
 }
 
-The smi value must be a number (not a string). Valid values: 1.0, 1.25, 1.5, 1.75, 2.0, 2.25, 2.5, 2.75, 3.0, 3.25, 3.5, 3.75, 4.0, 4.25, 4.5, 4.75, 5.0`;
+// Throws if any anchor image is not loaded.
+function assertAnchorsReady(callerName) {
+  for (let i = 1; i <= 5; i++) {
+    if (anchorImages[i] === undefined) {
+      throw new Error(`${callerName}: SMI anchor ${i} image is missing — server not fully initialized`);
+    }
+  }
+}
+
+// One AI run: returns the validated comparisons + summary. Never returns a number.
+async function runSMIPairwiseComparison(subjectBase64) {
+  if (typeof subjectBase64 !== "string" || subjectBase64.length === 0) {
+    throw new Error("runSMIPairwiseComparison: subjectBase64 is missing");
+  }
+  assertAnchorsReady("runSMIPairwiseComparison");
+
+  const content = [];
+  for (let i = 1; i <= 5; i++) {
+    content.push({ type: "text", text: `ANCHOR ${i}:` });
+    content.push({ type: "image_url", image_url: { url: `data:image/jpeg;base64,${anchorImages[i].base64}` } });
+  }
+  content.push({ type: "text", text: "PAINTING TO SCORE:" });
+  content.push({ type: "image_url", image_url: { url: `data:image/jpeg;base64,${subjectBase64}` } });
+  content.push({ type: "text", text: SMI_PAIRWISE_PROMPT });
+
+  const aiResponse = await callAI([{ role: "user", content }], 2000, "", true, DEFAULT_TEMPERATURE);
+
+  if (aiResponse === null || typeof aiResponse !== "object") {
+    throw new Error("runSMIPairwiseComparison: AI did not return a JSON object");
+  }
+  if (!Array.isArray(aiResponse.comparisons)) {
+    throw new Error("runSMIPairwiseComparison: AI response is missing the comparisons array");
+  }
+  if (aiResponse.comparisons.length !== 5) {
+    throw new Error(`runSMIPairwiseComparison: expected 5 comparisons, got ${aiResponse.comparisons.length}`);
+  }
+  if (typeof aiResponse.summary !== "string" || aiResponse.summary.trim().length === 0) {
+    throw new Error("runSMIPairwiseComparison: AI response is missing the summary");
+  }
+
+  const comparisons = aiResponse.comparisons.map((c, idx) => {
+    const expectedAnchor = idx + 1;
+    if (c === null || typeof c !== "object") {
+      throw new Error(`runSMIPairwiseComparison: comparison ${expectedAnchor} is not an object`);
+    }
+    if (c.anchor !== expectedAnchor) {
+      throw new Error(`runSMIPairwiseComparison: comparison ${expectedAnchor} has anchor ${c.anchor}; anchors must be 1–5 in order`);
+    }
+    if (!Object.prototype.hasOwnProperty.call(SMI_JUDGMENT_STRENGTH, c.judgment)) {
+      throw new Error(`runSMIPairwiseComparison: comparison ${expectedAnchor} has invalid judgment "${c.judgment}"`);
+    }
+    if (typeof c.reason !== "string" || c.reason.trim().length === 0) {
+      throw new Error(`runSMIPairwiseComparison: comparison ${expectedAnchor} is missing its reason`);
+    }
+    return {
+      anchor: expectedAnchor,
+      judgment: c.judgment,
+      strength: SMI_JUDGMENT_STRENGTH[c.judgment],
+      reason: c.reason.trim()
+    };
+  });
+
+  return { comparisons, summary: aiResponse.summary.trim() };
+}
+
+// Pure code, no AI: turns five judgments into a position on the 1–5 scale.
+// Returns { raw, contradiction } where contradiction is a text description or null.
+function placeSMIFromComparisons(comparisons) {
+  if (!Array.isArray(comparisons) || comparisons.length !== 5) {
+    throw new Error("placeSMIFromComparisons: exactly 5 comparisons are required");
+  }
+  const s = comparisons.map(c => {
+    if (typeof c.strength !== "number") {
+      throw new Error(`placeSMIFromComparisons: comparison for anchor ${c.anchor} is missing strength`);
+    }
+    return c.strength;
+  });
+
+  // Anchors rise in appeal 1→5, so the painting's advantage must never grow
+  // as the anchor gets stronger. If it does, the AI contradicted itself.
+  for (let k = 0; k < 4; k++) {
+    if (s[k + 1] > s[k]) {
+      return {
+        raw: null,
+        contradiction: `vs anchor ${k + 1} "${comparisons[k].judgment}" but vs anchor ${k + 2} "${comparisons[k + 1].judgment}"`
+      };
+    }
+  }
+
+  // "About the same" as one or more anchors: sit on them (average if two adjacent).
+  const sameAnchors = [];
+  s.forEach((v, idx) => { if (v === 0) sameAnchors.push(idx + 1); });
+  if (sameAnchors.length > 0) {
+    const sum = sameAnchors.reduce((a, b) => a + b, 0);
+    return { raw: sum / sameAnchors.length, contradiction: null };
+  }
+
+  // Above every anchor, or below every anchor.
+  if (s[4] > 0) return { raw: 5, contradiction: null };
+  if (s[0] < 0) return { raw: 1, contradiction: null };
+
+  // Between anchor L (painting beats it) and anchor L+1 (painting loses to it).
+  let L = null;
+  for (let k = 0; k < 5; k++) {
+    if (s[k] > 0) L = k + 1;
+  }
+  if (L === null || L === 5) {
+    throw new Error("placeSMIFromComparisons: could not find bracketing anchors");
+  }
+  const above = s[L - 1];      // how strongly it beats the lower anchor (1 or 2)
+  const below = -s[L];         // how strongly it loses to the upper anchor (1 or 2)
+  return { raw: L + above / (above + below), contradiction: null };
+}
+
+function roundSMIToQuarter(value) {
+  if (typeof value !== "number" || isNaN(value)) {
+    throw new Error(`roundSMIToQuarter: value must be a number, got ${value}`);
+  }
+  const rounded = Math.round(value * 4) / 4;
+  return Math.min(5, Math.max(1, rounded));
+}
+
+// Full SMI: SMI_RUNS independent runs, unrounded scores averaged, then rounded to 0.25.
+// Differences between runs are logged, not flagged. A run that contradicts itself is
+// dropped and logged; throws (no score) only if every run contradicts itself.
+async function computeSMI(subjectBase64, label) {
+  if (typeof label !== "string" || label.length === 0) {
+    throw new Error("computeSMI: label is missing");
+  }
+  assertAnchorsReady("computeSMI");
+  const version = buildSMIVersionStamp();
+
+  const runPromises = [];
+  for (let r = 0; r < SMI_RUNS; r++) {
+    runPromises.push(runSMIPairwiseComparison(subjectBase64));
+  }
+  const runs = await Promise.all(runPromises);
+
+  const placed = runs.map((run, idx) => {
+    const p = placeSMIFromComparisons(run.comparisons);
+    const judgments = run.comparisons.map(c => c.judgment).join(", ");
+    console.log(`SMI ${label} run ${idx + 1}: [${judgments}] → ${p.raw === null ? "CONTRADICTION" : p.raw.toFixed(3)}`);
+    return { ...run, raw: p.raw, contradiction: p.contradiction };
+  });
+
+  // A run whose own comparisons contradict each other has no place on the scale.
+  // Score from the runs that do; give no score only if every run contradicts itself.
+  const usable = placed.filter(p => p.contradiction === null);
+  placed.filter(p => p.contradiction !== null).forEach(p => {
+    console.warn(`SMI ${label}: one run dropped for contradicting itself — ${p.contradiction}`);
+  });
+  if (usable.length === 0) {
+    throw new Error(`SMI_FLAGGED (${label}): every AI run contradicted itself — ${placed.map(p => p.contradiction).join("; ")}`);
+  }
+
+  const raws = usable.map(p => p.raw);
+  const average = raws.reduce((a, b) => a + b, 0) / raws.length;
+  const smi = roundSMIToQuarter(average);
+  const spread = Math.max(...raws) - Math.min(...raws);
+
+  console.log(`SMI ${label}: final ${smi} (average raw ${average.toFixed(3)}, run spread ${spread.toFixed(2)})`);
+
+  return {
+    smi,
+    justification: usable[0].summary,
+    comparisons: usable.map(p => p.comparisons),
+    runRawScores: raws,
+    runsUsed: usable.length,
+    version
+  };
+}
 
 // ====================
 // AI CALLER FUNCTION
@@ -1429,16 +1544,16 @@ Write exactly 1-2 sentences about ${artistName}'s current career level using neu
 });
 
 // ====================================================================================
-// ENDPOINT: SKILL MASTERY INDEX (SMI) - HOLISTIC EVALUATION
+// ENDPOINT: SKILL MASTERY INDEX (SMI) - BUYER APPEAL (pairwise vs. anchors)
 // ====================================================================================
 app.post("/analyze-smi", async (req, res) => {
   try {
     console.log("Received SMI analysis request");
 
-    // Verify anchors are initialized
+    // Verify anchors are loaded
     for (let i = 1; i <= 5; i++) {
-      if (!anchorAnalyses[i]) {
-        console.error(`/analyze-smi: anchor ${i} analysis is missing — server not fully initialized`);
+      if (anchorImages[i] === undefined) {
+        console.error(`/analyze-smi: anchor ${i} image is missing — server not fully initialized`);
         return res.status(503).json({ error: { message: "Server is still initializing. Please try again in a moment." } });
       }
     }
@@ -1490,66 +1605,27 @@ app.post("/analyze-smi", async (req, res) => {
       });
     }
 
-    // Step 1: Analyze the subject image using PROMPT_A
-    console.log("Analyzing subject artwork...");
-    let subjectAnalysis;
+    let result;
     try {
-      subjectAnalysis = await analyzeArtwork(processedImageBase64);
+      result = await computeSMI(processedImageBase64, `"${artTitle}" by ${artistName}`);
     } catch (err) {
-      console.error("Subject analysis failed:", err.message);
-      return res.status(500).json({ error: { message: "SMI evaluation failed during artwork analysis: " + err.message } });
+      if (err.message.startsWith("SMI_FLAGGED")) {
+        console.error("SMI flagged as inconsistent:", err.message);
+        return res.status(422).json({
+          error: { message: "We could not score this painting consistently, so no SMI was given. Please contact support@theartisansascent.com and we will review it." }
+        });
+      }
+      console.error("SMI evaluation failed:", err.message);
+      return res.status(500).json({ error: { message: "SMI evaluation failed: " + err.message } });
     }
 
-    // Step 2: Build PROMPT_B with anchor analyses and subject analysis substituted in
-    const promptB = PROMPT_B_TEMPLATE
-      .replace("{{ANCHOR_1_ANALYSIS}}", anchorAnalyses[1])
-      .replace("{{ANCHOR_2_ANALYSIS}}", anchorAnalyses[2])
-      .replace("{{ANCHOR_3_ANALYSIS}}", anchorAnalyses[3])
-      .replace("{{ANCHOR_4_ANALYSIS}}", anchorAnalyses[4])
-      .replace("{{ANCHOR_5_ANALYSIS}}", anchorAnalyses[5])
-      .replace("{{SUBJECT_ANALYSIS}}", subjectAnalysis);
-
-    const scoringMessages = [
-      { role: "user", content: promptB }
-    ];
-
-    console.log("Scoring subject artwork against anchors...");
-    let aiResponse;
-    try {
-      aiResponse = await callAI(scoringMessages, 1000, "", true);
-    } catch (err) {
-      console.error("Scoring AI call failed:", err.message);
-      return res.status(500).json({ error: { message: "SMI evaluation failed during scoring: " + err.message } });
-    }
-
-    const smiRaw = aiResponse.smi;
-    const justification = aiResponse.justification;
-
-    if (smiRaw === undefined || smiRaw === null) {
-      console.error("AI scoring response missing smi field");
-      return res.status(500).json({ error: { message: "AI returned incomplete response — missing smi" } });
-    }
-    if (typeof smiRaw !== "number" || isNaN(smiRaw)) {
-      console.error(`AI returned non-numeric smi: ${smiRaw}`);
-      return res.status(500).json({ error: { message: `AI returned invalid smi value: ${smiRaw}` } });
-    }
-    if (smiRaw < 1.0 || smiRaw > 5.0) {
-      console.error(`AI returned out-of-range smi: ${smiRaw}`);
-      return res.status(500).json({ error: { message: `AI returned out-of-range smi: ${smiRaw}. Must be 1.0–5.0.` } });
-    }
-    if (!justification || typeof justification !== "string" || justification.trim().length === 0) {
-      console.error("AI scoring response missing justification field");
-      return res.status(500).json({ error: { message: "AI returned incomplete response — missing justification" } });
-    }
-
-    const validIncrements = [1.0,1.25,1.5,1.75,2.0,2.25,2.5,2.75,3.0,3.25,3.5,3.75,4.0,4.25,4.5,4.75,5.0];
-    if (!validIncrements.includes(smiRaw)) {
-      console.error(`AI returned smi not on 0.25 increment: ${smiRaw}`);
-      return res.status(500).json({ error: { message: `AI returned smi not on valid 0.25 increment: ${smiRaw}` } });
-    }
-
-    console.log(`SMI result: ${smiRaw}`);
-    res.json({ smi: smiRaw, justification: justification.trim() });
+    console.log(`SMI result: ${result.smi}`, JSON.stringify(result.version));
+    res.json({
+      smi: result.smi,
+      justification: result.justification,
+      smi_version: result.version,
+      comparisons: result.comparisons
+    });
 
   } catch (error) {
     console.error("Unexpected error in SMI analysis:", error);
@@ -3371,61 +3447,15 @@ app.post('/api/batch/process-record', async (req, res) => {
           : resized.toString('base64');
         console.log(`Record ${id}: image preprocessed (${(processedImageBase64.length / 1024).toFixed(0)}kb base64)`);
       } catch (sharpError) {
-        console.warn(`Record ${id}: sharp preprocessing failed — using original:`, sharpError.message);
-        processedImageBase64 = rawImageBuffer.toString('base64');
+        throw new Error(`Record ${id}: image preprocessing failed — ${sharpError.message}`);
       }
     }
 
     if (mode.smi) {
       console.log(`Record ${id}: running SMI...`);
-
-      // Verify anchors are initialized
-      for (let i = 1; i <= 5; i++) {
-        if (!anchorAnalyses[i]) {
-          throw new Error(`Record ${id}: SMI cannot run — anchor ${i} analysis is missing. Server may not be fully initialized.`);
-        }
-      }
-
-      // Step 1: Analyze the subject image
-      let subjectAnalysis;
-      try {
-        subjectAnalysis = await analyzeArtwork(processedImageBase64);
-      } catch (err) {
-        throw new Error(`Record ${id}: SMI artwork analysis failed — ${err.message}`);
-      }
-
-      // Step 2: Score against anchor analyses
-      const promptB = PROMPT_B_TEMPLATE
-        .replace('{{ANCHOR_1_ANALYSIS}}', anchorAnalyses[1])
-        .replace('{{ANCHOR_2_ANALYSIS}}', anchorAnalyses[2])
-        .replace('{{ANCHOR_3_ANALYSIS}}', anchorAnalyses[3])
-        .replace('{{ANCHOR_4_ANALYSIS}}', anchorAnalyses[4])
-        .replace('{{ANCHOR_5_ANALYSIS}}', anchorAnalyses[5])
-        .replace('{{SUBJECT_ANALYSIS}}', subjectAnalysis);
-
-      let smiAiResponse;
-      try {
-        smiAiResponse = await callAI([{ role: 'user', content: promptB }], 1000, '', true, DEFAULT_TEMPERATURE);
-      } catch (err) {
-        throw new Error(`Record ${id}: SMI scoring failed — ${err.message}`);
-      }
-
-      const smiRaw = smiAiResponse.smi;
-      if (smiRaw === undefined || smiRaw === null) {
-        throw new Error(`Record ${id}: SMI response missing smi field`);
-      }
-      if (typeof smiRaw !== 'number' || isNaN(smiRaw)) {
-        throw new Error(`Record ${id}: SMI returned non-numeric smi: ${smiRaw}`);
-      }
-      if (smiRaw < 1.0 || smiRaw > 5.0) {
-        throw new Error(`Record ${id}: SMI returned out-of-range smi: ${smiRaw}`);
-      }
-      const validIncrements = [1.0,1.25,1.5,1.75,2.0,2.25,2.5,2.75,3.0,3.25,3.5,3.75,4.0,4.25,4.5,4.75,5.0];
-      if (!validIncrements.includes(smiRaw)) {
-        throw new Error(`Record ${id}: SMI returned smi not on valid 0.25 increment: ${smiRaw}`);
-      }
-
-      result.smi = smiRaw;
+      const smiResult = await computeSMI(processedImageBase64, `record ${id}`);
+      result.smi = smiResult.smi;
+      result.smi_version = smiResult.version;
       console.log(`Record ${id}: SMI=${result.smi}`);
     }
 
@@ -3752,33 +3782,16 @@ app.listen(PORT, async () => {
 });
 
 // ====================
-// SMI ARTWORK ANALYZER
-// ====================
-
-async function analyzeArtwork(imageBase64) {
-  const messages = [
-    {
-      role: "user",
-      content: [
-        { type: "image_url", image_url: { url: `data:image/jpeg;base64,${imageBase64}` } },
-        { type: "text", text: PROMPT_A }
-      ]
-    }
-  ];
-  const analysis = await callAI(messages, 1000, "", false);
-  if (!analysis || typeof analysis !== "string" || analysis.trim().length === 0) {
-    throw new Error("analyzeArtwork: AI returned empty analysis");
-  }
-  return analysis.trim();
-}
-
-// ====================
 // ANCHOR INITIALIZATION
 // ====================
 
+// Loads the five anchor images once at startup. No AI calls here: the anchors
+// are shown to the AI as images alongside every painting being scored.
 async function initializeAnchors() {
   console.log("Initializing SMI anchors...");
+  const crypto = require("crypto");
   const anchorsDir = path.join(__dirname, "public", "anchors");
+  const hashes = [];
 
   for (let i = 1; i <= 5; i++) {
     const imagePath = path.join(anchorsDir, `${i}.jpg`);
@@ -3789,19 +3802,22 @@ async function initializeAnchors() {
       throw new Error(`initializeAnchors: Failed to read anchor image ${i}.jpg — ${err.message}`);
     }
 
-    const imageBase64 = imageBuffer.toString("base64");
-    console.log(`Analyzing anchor ${i}...`);
-
-    let analysis;
+    let resized;
     try {
-      analysis = await analyzeArtwork(imageBase64);
+      resized = await sharp(imageBuffer)
+        .resize(1600, 1600, { fit: "inside", withoutEnlargement: true })
+        .jpeg({ quality: 90 })
+        .toBuffer();
     } catch (err) {
-      throw new Error(`initializeAnchors: Failed to analyze anchor ${i} — ${err.message}`);
+      throw new Error(`initializeAnchors: Failed to process anchor image ${i}.jpg — ${err.message}`);
     }
 
-    anchorAnalyses[i] = analysis;
-    console.log(`Anchor ${i} analysis complete (${analysis.length} chars)`);
+    const sha256 = crypto.createHash("sha256").update(imageBuffer).digest("hex");
+    anchorImages[i] = { base64: resized.toString("base64"), sha256 };
+    hashes.push(sha256);
+    console.log(`Anchor ${i} loaded (${(resized.length / 1024).toFixed(0)} KB, sha256 ${sha256.slice(0, 12)})`);
   }
 
-  console.log("All 5 SMI anchors initialized.");
+  anchorSetHash = crypto.createHash("sha256").update(hashes.join("|")).digest("hex").slice(0, 12);
+  console.log(`All 5 SMI anchors loaded. Anchor set fingerprint: ${anchorSetHash}`);
 }
