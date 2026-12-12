@@ -143,23 +143,24 @@ function roundSMIUp(value) {
 // ====================
 
 // Filled at startup by initializeAnchors(). Never modified after that.
-// Keyed 1–5. Each entry: { base64, sha256 }
-const anchorImages = {};
-// Short fingerprint of the five anchor files, set by initializeAnchors().
+// anchorImages[rc][level] = { base64, sha256 }   rc = 1..3, level = 1..5
+const anchorImages = { 1: {}, 2: {}, 3: {} };
+// Short fingerprint of all 15 anchor files, set by initializeAnchors().
 let anchorSetHash = null;
 
 // ====================
-// SMI BUYER-APPEAL SCORING (pairwise vs. five fixed anchors)
+// SMI SCORING: classify into a Representational Class (RC), then compare
+// pairwise with that class's five anchors.
 // ====================
 
 // Change these whenever the prompt or rubric wording changes, so stored
 // scores can be traced to the exact method that produced them.
-const SMI_PROMPT_VERSION = "SMI-PAIRWISE-1";
-const SMI_RUBRIC_VERSION = "BUYER-APPEAL-RUBRIC-1";
-const SMI_RUNS = 2;                 // independent AI runs per painting; their average is kept
+const SMI_PROMPT_VERSION = "SMI-RC-PAIRWISE-2";
+const SMI_RUBRIC_VERSION = "RC-RUBRIC-1";
+const SMI_RUNS = 2;                 // independent scoring runs per painting; their average is kept
 
 // Judgment labels the AI may use, and their strength on a -2..+2 scale.
-// Positive = the painting has MORE buyer appeal than the anchor.
+// Positive = the painting is STRONGER than the anchor.
 const SMI_JUDGMENT_STRENGTH = {
   much_less: -2,
   less: -1,
@@ -168,31 +169,89 @@ const SMI_JUDGMENT_STRENGTH = {
   much_more: 2
 };
 
-const SMI_PAIRWISE_PROMPT = `SMI BUYER-APPEAL COMPARISON
+const SMI_NO_ARTIST_RULES = `- Judge only what you can see in the images. The artist plays no part in this.
+- If you recognize any painting (the one being judged or any anchor) or its artist, ignore that completely. Fame, reputation, price history and critical opinion add nothing; an unknown artist loses nothing.`;
 
-You are an experienced auction specialist who knows what everyday art buyers bid on. Above are five REFERENCE paintings labelled ANCHOR 1 to ANCHOR 5, followed by one PAINTING TO SCORE.
+const SMI_CLASSIFY_PROMPT = `REPRESENTATIONAL CLASS
 
-Compare the PAINTING TO SCORE with each anchor, one at a time, and answer this question for each:
+Look at the painting above. Its title is given only because it can help you interpret what is shown.
 
-"If both were offered at the same auction, would more buyers want the PAINTING TO SCORE, or the anchor?"
+Answer two yes/no questions:
 
-Judge through a buyer's eyes using this rubric:
-1. Subject appeal: is the subject something many people want to live with?
-2. Decor fit: would it sit well in a typical home or office?
-3. Emotional pull: does it create an immediate feeling (calm, joy, nostalgia, awe)?
-4. Perceived finish: does it look complete and professional to an ordinary buyer? (A buyer's impression, not a technical critique.)
-5. Distinctiveness: would it stand out and be remembered among other works for sale?
+Q1 "photorealism": Is a large majority of the painting photorealism, or a clear attempt at photorealism, using real-world colors (for example green or autumn leaves, sky-colored skies)? Significant color substitution (such as a purple sky or red grass) means NO. Rendering flaws (such as slightly wrong proportions) do NOT change the answer if the painting is clearly attempting realism. Trompe l'oeil is always YES.
+
+Q2 "recognizable": Can you definitely recognize objects from the real world in it (figures, animals, landscape, buildings, objects) WITHOUT needing the title? Answer NO if it is purely non-objective, or if it only hints at something real that different viewers might read differently.
 
 Rules:
-- Judge only what you see. Ignore any artist name, reputation, or whether you recognise the work.
-- Do not reward realism for its own sake; realism is measured elsewhere. Reward it only where it adds buyer appeal.
+${SMI_NO_ARTIST_RULES}
+
+Return ONLY valid JSON in exactly this shape:
+{ "photorealism": true, "recognizable": true, "reason": "one sentence" }`;
+
+const SMI_SHARED_RUBRIC = `WHAT SMI MEASURES
+How strong the painting is for its own audience. Judge as a buyer who already likes this kind of work. A dark, unusual or niche subject is never marked down for being niche, and suitability for a typical living room does not count. The judgment comes only from what is visible, using the criteria below.
+
+SHARED CRITERIA (all classes)
+1. Grabs attention from across the room: in a gallery, this is the painting you notice first and do a double take on, because of its contrast, color palette or subject.
+2. Holds attention up close: lines lead the eye through the painting to different focal points; detail increases near the focus; the focus is strengthened by perspective, form and contrast; design elements such as pattern, rhythm and motion keep you looking.
+3. Emotional response: the painting makes you feel something (for example zigzag lines with reds suggest frustration or anger; smooth lines, soft edges and muted blues or sage greens feel calm). With figures, the emotion can come from what they are going through, such as isolation or calm.
+4. Uniqueness and creativity: the painting shows its own voice, not a familiar formula.
+A top-level painting does not need every quality, but it must be dominant in most of them.`;
+
+const SMI_CLASS_RUBRICS = {
+  1: `CLASS RC1: ABSTRACT (purely non-objective, or only hints of something real)
+In addition to the shared criteria, the strongest RC1 paintings have:
+- Suggestion without clear depiction: shapes or marks may hint at something real, but nothing is clearly recognizable and each viewer may read it differently; the title can help the viewer find a meaning, and that sense of discovery adds strength.
+- Layering that rewards a closer look: hidden marks, writing or structures appear under or through other layers of color and line.
+- A bold disruptor: for example a strong slash of color that breaks a dominant shape and pulls the eye.
+- A feeling that something is there: a sense of hidden meaning or story.
+Weak RC1 paintings have few elements or principles of design, no advanced technique (brushwork, palette knife, impasto), no leading lines, no sense of subject or meaning, evoke little emotion, and look easy to reproduce. For example, a painting that is only two soft-edged rectangles of blended color is weak, whatever its reputation.`,
+
+  2: `CLASS RC2: STYLIZED REPRESENTATION (real-world objects clearly recognizable, but not realism)
+In addition to the shared criteria, the strongest RC2 paintings have:
+- Confident changes from reality: colors may be substituted (a red sky, purple grass) and it still works because the values carry the shapes; forms may be exaggerated (smaller heads, longer necks).
+- Edges that create depth: soft and hard lines tell the viewer what is near and what is far.
+- Painterly, creative handling throughout, and never realistic at any distance.
+- Layering and double imagery: for example the ghost of a girl on a hay wagon that you only notice on a closer look.
+- Some abstraction mixed in: lines that don't connect to anything real but add interest.
+- A consistent palette that builds the overall mood.
+Strong RC2 paintings also show much of the command of design and technique expected in realism. A very dark subject can still be top-level when it is masterfully executed and emotionally powerful.`,
+
+  3: `CLASS RC3: REALISM (a large majority photorealistic, or clearly attempting it, in real-world colors)
+In addition to the shared criteria, the strongest RC3 paintings have:
+- The photograph illusion: at a distance you think it is a photograph, then realize it is a painting.
+- Painterly up close, sharp from afar: brushstrokes and glazing visible up close that sharpen into realism as you step back.
+- Drama through light: for example single-source lighting that models shapes and controls the focus, or a dark wood under a rainy sky with a distant opening where sunlight lights a tree's golden leaves, so the place feels secret or sacred. Atmosphere, light, color and depth of field work together.
+- Full command of the elements and principles of design, plus advanced techniques.
+- Emotion carried by human or animal figures.
+Excellent realistic rendering alone is NOT enough to be the strongest: a technically perfect trompe l'oeil that neither grabs attention nor stirs emotion is strong but not top-level. Rendering flaws (a head slightly too large, an arm slightly too long) count against a painting.`
+};
+
+function buildSMIPairwisePrompt(rc) {
+  const classRubric = SMI_CLASS_RUBRICS[rc];
+  if (classRubric === undefined) {
+    throw new Error(`buildSMIPairwisePrompt: no rubric for representational class ${rc}`);
+  }
+  return `SMI COMPARISON
+
+Above are five REFERENCE paintings labelled ANCHOR 1 to ANCHOR 5, followed by one PAINTING TO JUDGE with its title. All six belong to the same representational class. The title is given only because it can help interpret what is shown.
+
+Compare the PAINTING TO JUDGE with each anchor, one at a time, and answer for each:
+"Using the rubric below, is the PAINTING TO JUDGE a stronger or weaker painting than this anchor?"
+
+${SMI_SHARED_RUBRIC}
+
+${classRubric}
+
+Rules:
+${SMI_NO_ARTIST_RULES}
 - Each comparison is independent: compare the painting with that one anchor only.
 - Use exactly one of these judgments for each anchor:
-  "much_less"  = far fewer buyers would want the painting than the anchor
-  "less"       = somewhat fewer buyers would want the painting
-  "about_same" = about the same number of buyers
-  "more"       = somewhat more buyers would want the painting
-  "much_more"  = far more buyers would want the painting
+  "much_less"  = the painting is far weaker than the anchor
+  "less"       = the painting is somewhat weaker
+  "about_same" = about equal
+  "more"       = the painting is somewhat stronger
+  "much_more"  = the painting is far stronger
 - Give a one-sentence reason for each judgment that refers to the rubric.
 - Do NOT give any numeric score, rating, or level anywhere in your answer.
 
@@ -205,8 +264,9 @@ Return ONLY valid JSON in exactly this shape, with all five anchors in order:
     { "anchor": 4, "judgment": "less", "reason": "..." },
     { "anchor": 5, "judgment": "much_less", "reason": "..." }
   ],
-  "summary": "Two or three sentences describing the painting's buyer appeal in plain language, with no numbers."
+  "summary": "Two or three sentences describing the painting's strengths and weaknesses in plain language, with no numbers."
 }`;
+}
 
 // Builds the version stamp stored with every SMI score.
 function buildSMIVersionStamp() {
@@ -227,30 +287,75 @@ function buildSMIVersionStamp() {
   };
 }
 
-// Throws if any anchor image is not loaded.
+// Throws if any of the 15 anchor images is not loaded.
 function assertAnchorsReady(callerName) {
-  for (let i = 1; i <= 5; i++) {
-    if (anchorImages[i] === undefined) {
-      throw new Error(`${callerName}: SMI anchor ${i} image is missing — server not fully initialized`);
+  for (let rc = 1; rc <= 3; rc++) {
+    for (let level = 1; level <= 5; level++) {
+      if (anchorImages[rc][level] === undefined) {
+        throw new Error(`${callerName}: SMI anchor rc${rc}_${level} image is missing — server not fully initialized`);
+      }
     }
   }
 }
 
-// One AI run: returns the validated comparisons + summary. Never returns a number.
-async function runSMIPairwiseComparison(subjectBase64) {
+// One AI call: decides the Representational Class. The AI answers two yes/no
+// questions; this code turns the answers into the class.
+async function classifyRepresentationalClass(subjectBase64, title) {
+  if (typeof subjectBase64 !== "string" || subjectBase64.length === 0) {
+    throw new Error("classifyRepresentationalClass: subjectBase64 is missing");
+  }
+  if (typeof title !== "string" || title.trim().length === 0) {
+    throw new Error("classifyRepresentationalClass: title is missing");
+  }
+
+  const content = [
+    { type: "image_url", image_url: { url: `data:image/jpeg;base64,${subjectBase64}` } },
+    { type: "text", text: `TITLE: ${title.trim()}\n\n${SMI_CLASSIFY_PROMPT}` }
+  ];
+  const aiResponse = await callAI([{ role: "user", content }], 1000, "", true, DEFAULT_TEMPERATURE);
+
+  if (aiResponse === null || typeof aiResponse !== "object") {
+    throw new Error("classifyRepresentationalClass: AI did not return a JSON object");
+  }
+  if (typeof aiResponse.photorealism !== "boolean") {
+    throw new Error(`classifyRepresentationalClass: photorealism must be true or false, got ${aiResponse.photorealism}`);
+  }
+  if (typeof aiResponse.recognizable !== "boolean") {
+    throw new Error(`classifyRepresentationalClass: recognizable must be true or false, got ${aiResponse.recognizable}`);
+  }
+  if (typeof aiResponse.reason !== "string" || aiResponse.reason.trim().length === 0) {
+    throw new Error("classifyRepresentationalClass: AI response is missing the reason");
+  }
+
+  let rc;
+  if (aiResponse.photorealism === true) rc = 3;
+  else if (aiResponse.recognizable === true) rc = 2;
+  else rc = 1;
+
+  return { rc, reason: aiResponse.reason.trim() };
+}
+
+// One scoring run: returns the validated comparisons + summary. Never returns a number.
+async function runSMIPairwiseComparison(subjectBase64, title, rc) {
   if (typeof subjectBase64 !== "string" || subjectBase64.length === 0) {
     throw new Error("runSMIPairwiseComparison: subjectBase64 is missing");
+  }
+  if (typeof title !== "string" || title.trim().length === 0) {
+    throw new Error("runSMIPairwiseComparison: title is missing");
+  }
+  if (anchorImages[rc] === undefined) {
+    throw new Error(`runSMIPairwiseComparison: invalid representational class ${rc}`);
   }
   assertAnchorsReady("runSMIPairwiseComparison");
 
   const content = [];
   for (let i = 1; i <= 5; i++) {
     content.push({ type: "text", text: `ANCHOR ${i}:` });
-    content.push({ type: "image_url", image_url: { url: `data:image/jpeg;base64,${anchorImages[i].base64}` } });
+    content.push({ type: "image_url", image_url: { url: `data:image/jpeg;base64,${anchorImages[rc][i].base64}` } });
   }
-  content.push({ type: "text", text: "PAINTING TO SCORE:" });
+  content.push({ type: "text", text: `PAINTING TO JUDGE (title: ${title.trim()}):` });
   content.push({ type: "image_url", image_url: { url: `data:image/jpeg;base64,${subjectBase64}` } });
-  content.push({ type: "text", text: SMI_PAIRWISE_PROMPT });
+  content.push({ type: "text", text: buildSMIPairwisePrompt(rc) });
 
   const aiResponse = await callAI([{ role: "user", content }], 2000, "", true, DEFAULT_TEMPERATURE);
 
@@ -305,7 +410,7 @@ function placeSMIFromComparisons(comparisons) {
     return c.strength;
   });
 
-  // Anchors rise in appeal 1→5, so the painting's advantage must never grow
+  // Anchors rise in strength 1→5, so the painting's advantage must never grow
   // as the anchor gets stronger. If it does, the AI contradicted itself.
   for (let k = 0; k < 4; k++) {
     if (s[k + 1] > s[k]) {
@@ -349,19 +454,27 @@ function roundSMIToQuarter(value) {
   return Math.min(5, Math.max(1, rounded));
 }
 
-// Full SMI: SMI_RUNS independent runs, unrounded scores averaged, then rounded to 0.25.
+// Full SMI: classify once, then SMI_RUNS independent scoring runs against that
+// class's anchors; unrounded scores averaged, then rounded to 0.25.
 // Differences between runs are logged, not flagged. A run that contradicts itself is
 // dropped and logged; throws (no score) only if every run contradicts itself.
-async function computeSMI(subjectBase64, label) {
+async function computeSMI(subjectBase64, title, label) {
   if (typeof label !== "string" || label.length === 0) {
     throw new Error("computeSMI: label is missing");
+  }
+  if (typeof title !== "string" || title.trim().length === 0) {
+    throw new Error(`computeSMI (${label}): title is missing`);
   }
   assertAnchorsReady("computeSMI");
   const version = buildSMIVersionStamp();
 
+  const classification = await classifyRepresentationalClass(subjectBase64, title);
+  const rc = classification.rc;
+  console.log(`SMI ${label}: class RC${rc} — ${classification.reason}`);
+
   const runPromises = [];
   for (let r = 0; r < SMI_RUNS; r++) {
-    runPromises.push(runSMIPairwiseComparison(subjectBase64));
+    runPromises.push(runSMIPairwiseComparison(subjectBase64, title, rc));
   }
   const runs = await Promise.all(runPromises);
 
@@ -387,10 +500,12 @@ async function computeSMI(subjectBase64, label) {
   const smi = roundSMIToQuarter(average);
   const spread = Math.max(...raws) - Math.min(...raws);
 
-  console.log(`SMI ${label}: final ${smi} (average raw ${average.toFixed(3)}, run spread ${spread.toFixed(2)})`);
+  console.log(`SMI ${label}: RC${rc}, final ${smi} (average raw ${average.toFixed(3)}, run spread ${spread.toFixed(2)})`);
 
   return {
     smi,
+    rc,
+    rcReason: classification.reason,
     justification: usable[0].summary,
     comparisons: usable.map(p => p.comparisons),
     runRawScores: raws,
@@ -1551,11 +1666,11 @@ app.post("/analyze-smi", async (req, res) => {
     console.log("Received SMI analysis request");
 
     // Verify anchors are loaded
-    for (let i = 1; i <= 5; i++) {
-      if (anchorImages[i] === undefined) {
-        console.error(`/analyze-smi: anchor ${i} image is missing — server not fully initialized`);
-        return res.status(503).json({ error: { message: "Server is still initializing. Please try again in a moment." } });
-      }
+    try {
+      assertAnchorsReady("/analyze-smi");
+    } catch (err) {
+      console.error(err.message);
+      return res.status(503).json({ error: { message: "Server is still initializing. Please try again in a moment." } });
     }
 
     const { image, imageType, artTitle, artistName } = req.body;
@@ -1577,6 +1692,11 @@ app.post("/analyze-smi", async (req, res) => {
       return res.status(400).json({
         error: { message: `Unsupported image type: ${imageType}. Please upload a JPEG or PNG file.` }
       });
+    }
+
+    if (typeof artTitle !== "string" || artTitle.trim().length === 0) {
+      console.log("Missing artTitle in request");
+      return res.status(400).json({ error: { message: "Artwork title is required." } });
     }
 
     console.log(`Processing SMI for: "${artTitle}" by ${artistName}`);
@@ -1607,7 +1727,7 @@ app.post("/analyze-smi", async (req, res) => {
 
     let result;
     try {
-      result = await computeSMI(processedImageBase64, `"${artTitle}" by ${artistName}`);
+      result = await computeSMI(processedImageBase64, artTitle, `"${artTitle}" by ${artistName}`);
     } catch (err) {
       if (err.message.startsWith("SMI_FLAGGED")) {
         console.error("SMI flagged as inconsistent:", err.message);
@@ -1623,6 +1743,7 @@ app.post("/analyze-smi", async (req, res) => {
     res.json({
       smi: result.smi,
       justification: result.justification,
+      rc: result.rc,
       smi_version: result.version,
       comparisons: result.comparisons
     });
@@ -3453,10 +3574,11 @@ app.post('/api/batch/process-record', async (req, res) => {
 
     if (mode.smi) {
       console.log(`Record ${id}: running SMI...`);
-      const smiResult = await computeSMI(processedImageBase64, `record ${id}`);
+      const smiResult = await computeSMI(processedImageBase64, record.title, `record ${id}`);
       result.smi = smiResult.smi;
+      result.smi_rc = smiResult.rc;
       result.smi_version = smiResult.version;
-      console.log(`Record ${id}: SMI=${result.smi}`);
+      console.log(`Record ${id}: RC${result.smi_rc} SMI=${result.smi}`);
     }
 
     if (mode.ri) {
@@ -3785,39 +3907,43 @@ app.listen(PORT, async () => {
 // ANCHOR INITIALIZATION
 // ====================
 
-// Loads the five anchor images once at startup. No AI calls here: the anchors
-// are shown to the AI as images alongside every painting being scored.
+// Loads the 15 anchor images (5 per Representational Class) once at startup.
+// Files: public/anchors/rc1_1.jpg … rc1_5.jpg, rc2_1.jpg … rc2_5.jpg, rc3_1.jpg … rc3_5.jpg
+// No AI calls here: the anchors are shown to the AI as images alongside every painting.
 async function initializeAnchors() {
   console.log("Initializing SMI anchors...");
   const crypto = require("crypto");
   const anchorsDir = path.join(__dirname, "public", "anchors");
   const hashes = [];
 
-  for (let i = 1; i <= 5; i++) {
-    const imagePath = path.join(anchorsDir, `${i}.jpg`);
-    let imageBuffer;
-    try {
-      imageBuffer = fs.readFileSync(imagePath);
-    } catch (err) {
-      throw new Error(`initializeAnchors: Failed to read anchor image ${i}.jpg — ${err.message}`);
-    }
+  for (let rc = 1; rc <= 3; rc++) {
+    for (let level = 1; level <= 5; level++) {
+      const fileName = `rc${rc}_${level}.jpg`;
+      const imagePath = path.join(anchorsDir, fileName);
+      let imageBuffer;
+      try {
+        imageBuffer = fs.readFileSync(imagePath);
+      } catch (err) {
+        throw new Error(`initializeAnchors: Failed to read anchor image ${fileName} — ${err.message}`);
+      }
 
-    let resized;
-    try {
-      resized = await sharp(imageBuffer)
-        .resize(1600, 1600, { fit: "inside", withoutEnlargement: true })
-        .jpeg({ quality: 90 })
-        .toBuffer();
-    } catch (err) {
-      throw new Error(`initializeAnchors: Failed to process anchor image ${i}.jpg — ${err.message}`);
-    }
+      let resized;
+      try {
+        resized = await sharp(imageBuffer)
+          .resize(1600, 1600, { fit: "inside", withoutEnlargement: true })
+          .jpeg({ quality: 90 })
+          .toBuffer();
+      } catch (err) {
+        throw new Error(`initializeAnchors: Failed to process anchor image ${fileName} — ${err.message}`);
+      }
 
-    const sha256 = crypto.createHash("sha256").update(imageBuffer).digest("hex");
-    anchorImages[i] = { base64: resized.toString("base64"), sha256 };
-    hashes.push(sha256);
-    console.log(`Anchor ${i} loaded (${(resized.length / 1024).toFixed(0)} KB, sha256 ${sha256.slice(0, 12)})`);
+      const sha256 = crypto.createHash("sha256").update(imageBuffer).digest("hex");
+      anchorImages[rc][level] = { base64: resized.toString("base64"), sha256 };
+      hashes.push(`${fileName}:${sha256}`);
+      console.log(`Anchor ${fileName} loaded (${(resized.length / 1024).toFixed(0)} KB, sha256 ${sha256.slice(0, 12)})`);
+    }
   }
 
   anchorSetHash = crypto.createHash("sha256").update(hashes.join("|")).digest("hex").slice(0, 12);
-  console.log(`All 5 SMI anchors loaded. Anchor set fingerprint: ${anchorSetHash}`);
+  console.log(`All 15 SMI anchors loaded. Anchor set fingerprint: ${anchorSetHash}`);
 }
