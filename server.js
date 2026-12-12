@@ -155,7 +155,7 @@ let anchorSetHash = null;
 
 // Change these whenever the prompt or rubric wording changes, so stored
 // scores can be traced to the exact method that produced them.
-const SMI_PROMPT_VERSION = "SMI-RC-PAIRWISE-3";
+const SMI_PROMPT_VERSION = "SMI-RC-PAIRWISE-5";
 const SMI_RUBRIC_VERSION = "RC-RUBRIC-2";
 const SMI_RUNS = 2;                 // independent scoring runs per painting; their average is kept
 
@@ -338,7 +338,8 @@ function buildSMIVersionStamp() {
     rubricVersion: SMI_RUBRIC_VERSION,
     anchorSet: anchorSetHash,
     runs: SMI_RUNS,
-    aggregation: "per run: mean of the 3 nearest anchor votes (end rule at anchors 1 and 5), or median of all 5 votes if the run contradicts itself; then mean of runs"
+    classification: "2 class calls; if they disagree, a 3rd call and the median class",
+    aggregation: "per run: end rule at anchors 1 and 5; no about_same = mean of the 2 bracketing anchor votes; one about_same at anchor k = mean of votes k-1,k,k+1; two+ about_same = median of those votes; contradiction = median of all 5 votes; then mean of runs"
   };
 }
 
@@ -388,6 +389,32 @@ async function classifyRepresentationalClass(subjectBase64, title) {
   else rc = 1;
 
   return { rc, reason: aiResponse.reason.trim() };
+}
+
+// Class decision with a check: ask twice; if the two answers disagree, ask a
+// third time and take the median class (if all three differ, that is RC2).
+async function decideRepresentationalClass(subjectBase64, title, label) {
+  const firstTwo = await Promise.all([
+    classifyRepresentationalClass(subjectBase64, title),
+    classifyRepresentationalClass(subjectBase64, title)
+  ]);
+  const answers = [...firstTwo];
+  answers.forEach((a, idx) => console.log(`SMI ${label}: class call ${idx + 1} → RC${a.rc} — ${a.reason}`));
+
+  if (answers[0].rc === answers[1].rc) {
+    return { rc: answers[0].rc, reason: answers[0].reason, classVotes: answers.map(a => a.rc), classDisagreement: false };
+  }
+
+  console.warn(`SMI ${label}: CLASS DISAGREEMENT — RC${answers[0].rc} vs RC${answers[1].rc}; asking a third time`);
+  const third = await classifyRepresentationalClass(subjectBase64, title);
+  answers.push(third);
+  console.log(`SMI ${label}: class call 3 → RC${third.rc} — ${third.reason}`);
+
+  const sortedRcs = answers.map(a => a.rc).sort((x, y) => x - y);
+  const medianRc = sortedRcs[1];
+  const chosen = answers.find(a => a.rc === medianRc);
+  console.warn(`SMI ${label}: class votes ${answers.map(a => "RC" + a.rc).join(", ")} → median RC${medianRc}`);
+  return { rc: medianRc, reason: chosen.reason, classVotes: answers.map(a => a.rc), classDisagreement: true };
 }
 
 // One scoring run: returns the validated comparisons + summary. Never returns a number.
@@ -489,29 +516,41 @@ function placeSMIFromComparisons(comparisons) {
   if (s[4] >= 0) return { raw: 5, contradiction: null };
   if (s[0] <= 0) return { raw: 1, contradiction: null };
 
-  // First guess comes from the anchors right around the painting, whose votes are
-  // the most reliable: the anchor(s) it is "about the same" as, or else the two
-  // anchors it falls between. The guess picks which three anchors are nearest.
+  // "About the same" anchors (vote = the anchor's own level).
   const sameLevels = [];
   s.forEach((v, idx) => { if (v === 0) sameLevels.push(idx + 1); });
-  let firstGuess;
-  if (sameLevels.length > 0) {
-    firstGuess = sameLevels.reduce((acc, level) => acc + level, 0) / sameLevels.length;
-  } else {
-    let lower = null;
-    for (let k = 0; k < 5; k++) {
-      if (s[k] > 0) lower = k + 1;
-    }
-    if (lower === null || lower === 5) {
-      throw smiError(399, "placeSMIFromComparisons: could not find the two anchors around the painting");
-    }
-    firstGuess = (votes[lower - 1] + votes[lower]) / 2;
-  }
-  const center = Math.min(4, Math.max(2, Math.round(firstGuess)));
-  const nearest = [center - 1, center, center + 1];
 
-  const sum = nearest.reduce((acc, level) => acc + votes[level - 1], 0);
-  return { raw: sum / 3, contradiction: null, nearestAnchors: nearest, votes };
+  // Two or more "about the same": median of those anchors' votes
+  // (with two, the median is their average).
+  if (sameLevels.length >= 2) {
+    const sameVotes = sameLevels.map(level => votes[level - 1]).sort((x, y) => x - y);
+    const mid = Math.floor(sameVotes.length / 2);
+    const median = sameVotes.length % 2 === 1 ? sameVotes[mid] : (sameVotes[mid - 1] + sameVotes[mid]) / 2;
+    return { raw: median, contradiction: null, votes, method: "median of about_same anchors" };
+  }
+
+  // Exactly one "about the same" at anchor k (only 2, 3 or 4 can reach here,
+  // because the end rule already handled 1 and 5): mean of votes k-1, k, k+1.
+  if (sameLevels.length === 1) {
+    const k = sameLevels[0];
+    if (k < 2 || k > 4) {
+      throw smiError(399, `placeSMIFromComparisons: single about_same at anchor ${k} should have been handled by the end rule`);
+    }
+    const raw = (votes[k - 2] + votes[k - 1] + votes[k]) / 3;
+    return { raw, contradiction: null, votes, method: `mean of anchors ${k - 1},${k},${k + 1}` };
+  }
+
+  // No "about the same": mean of the two anchors the painting falls between
+  // (the last anchor it beats and the next one up).
+  let lower = null;
+  for (let k = 0; k < 5; k++) {
+    if (s[k] > 0) lower = k + 1;
+  }
+  if (lower === null || lower === 5) {
+    throw smiError(399, "placeSMIFromComparisons: could not find the two anchors around the painting");
+  }
+  const raw = (votes[lower - 1] + votes[lower]) / 2;
+  return { raw, contradiction: null, votes, method: `mean of anchors ${lower},${lower + 1}` };
 }
 
 function roundSMIToQuarter(value) {
@@ -536,9 +575,9 @@ async function computeSMI(subjectBase64, title, label) {
   assertAnchorsReady("computeSMI");
   const version = buildSMIVersionStamp();
 
-  const classification = await classifyRepresentationalClass(subjectBase64, title);
+  const classification = await decideRepresentationalClass(subjectBase64, title, label);
   const rc = classification.rc;
-  console.log(`SMI ${label}: class RC${rc} — ${classification.reason}`);
+  console.log(`SMI ${label}: class decided RC${rc}`);
 
   const runPromises = [];
   for (let r = 0; r < SMI_RUNS; r++) {
@@ -549,7 +588,9 @@ async function computeSMI(subjectBase64, title, label) {
   const placed = runs.map((run, idx) => {
     const p = placeSMIFromComparisons(run.comparisons);
     const judgments = run.comparisons.map(c => c.judgment).join(", ");
-    const note = p.contradiction === null ? "" : ` (CONTRADICTION, scored as median of votes: ${p.contradiction})`;
+    const note = p.contradiction === null
+      ? (p.method === undefined ? " (end rule)" : ` (${p.method})`)
+      : ` (CONTRADICTION, scored as median of votes: ${p.contradiction})`;
     console.log(`SMI ${label} run ${idx + 1}: [${judgments}] → ${p.raw.toFixed(3)}${note}`);
     return { ...run, raw: p.raw, contradiction: p.contradiction };
   });
@@ -575,6 +616,8 @@ async function computeSMI(subjectBase64, title, label) {
     smi,
     rc,
     rcReason: classification.reason,
+    rcVotes: classification.classVotes,
+    rcDisagreement: classification.classDisagreement,
     justification: placed[0].summary,
     comparisons: placed.map(p => p.comparisons),
     runRawScores: raws,
@@ -1815,6 +1858,8 @@ app.post("/analyze-smi", async (req, res) => {
       smi: result.smi,
       justification: result.justification,
       rc: result.rc,
+      smi_rc_votes: result.rcVotes,
+      smi_rc_disagreement: result.rcDisagreement,
       smi_contradiction: result.contradiction,
       smi_contradiction_detail: result.contradictionDetail,
       smi_version: result.version,
@@ -3649,6 +3694,8 @@ app.post('/api/batch/process-record', async (req, res) => {
       const smiResult = await computeSMI(processedImageBase64, record.title, `record ${id}`);
       result.smi = smiResult.smi;
       result.smi_rc = smiResult.rc;
+      result.smi_rc_votes = smiResult.rcVotes;
+      result.smi_rc_disagreement = smiResult.rcDisagreement;
       result.smi_contradiction = smiResult.contradiction;
       result.smi_contradiction_detail = smiResult.contradictionDetail;
       result.smi_version = smiResult.version;
