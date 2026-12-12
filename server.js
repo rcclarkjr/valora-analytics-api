@@ -155,8 +155,8 @@ let anchorSetHash = null;
 
 // Change these whenever the prompt or rubric wording changes, so stored
 // scores can be traced to the exact method that produced them.
-const SMI_PROMPT_VERSION = "SMI-RC-PAIRWISE-5";
-const SMI_RUBRIC_VERSION = "RC-RUBRIC-2";
+const SMI_PROMPT_VERSION = "SMI-RC-PAIRWISE-6";
+const SMI_RUBRIC_VERSION = "RC-RUBRIC-3";
 const SMI_RUNS = 2;                 // independent scoring runs per painting; their average is kept
 
 // ====================
@@ -189,21 +189,34 @@ function smiError(code, detail) {
   return err;
 }
 
-// Wraps one AI call so a failure is reported with the right code.
+// Returns the site's active AI model, or throws SMI-310.
+function getActiveSMIModel() {
+  const modelConfig = readModelConfig();
+  if (!modelConfig || !modelConfig.activeModel) {
+    throw smiError(310, "getActiveSMIModel: no active AI model is configured");
+  }
+  return modelConfig.activeModel;
+}
+
+// Wraps one AI call to an explicitly named model, so SMI can run on any engine
+// (for the anchor test) without switching the site's active model.
 // malformedCode = code to use when the AI answered but the answer was unusable.
-async function callAIForSMI(stage, messages, maxTokens, malformedCode) {
+async function callAIForSMI(stage, model, messages, maxTokens, malformedCode) {
+  if (!VALID_AI_MODELS.includes(model)) {
+    throw smiError(310, `${stage}: model "${model}" is not in VALID_AI_MODELS`);
+  }
+  console.log(`SMI ${stage}: using AI model ${model}`);
   try {
-    return await callAI(messages, maxTokens, "", true, DEFAULT_TEMPERATURE);
+    return model.startsWith("claude-")
+      ? await callClaude(messages, maxTokens, "", true, DEFAULT_TEMPERATURE, model)
+      : await callOpenAI(messages, maxTokens, "", true, DEFAULT_TEMPERATURE, model);
   } catch (err) {
     const msg = typeof err.message === "string" ? err.message : String(err);
-    if (msg.startsWith("NO_MODEL_CONFIGURED")) {
-      throw smiError(310, `${stage}: ${msg}`);
-    }
     if (msg.includes("returned invalid JSON") || msg.includes("returned no text content") || msg.includes("returned no message content")) {
-      throw smiError(malformedCode, `${stage}: ${msg}`);
+      throw smiError(malformedCode, `${stage} (${model}): ${msg}`);
     }
     const status = err.response !== undefined ? ` (HTTP ${err.response.status})` : "";
-    throw smiError(311, `${stage}: AI call failed${status} — ${msg}`);
+    throw smiError(311, `${stage} (${model}): AI call failed${status} — ${msg}`);
   }
 }
 
@@ -249,6 +262,7 @@ SHARED CRITERIA (all classes)
 2. Holds attention up close: lines lead the eye through the painting to different focal points; detail increases near the focus; the focus is strengthened by perspective, form and contrast; design elements such as pattern, rhythm and motion keep you looking.
 3. Emotional response: the painting makes you feel something (for example zigzag lines with reds suggest frustration or anger; smooth lines, soft edges and muted blues or sage greens feel calm). With figures, the emotion can come from what they are going through, such as isolation or calm.
 4. Uniqueness and creativity: the painting shows its own voice, not a familiar formula.
+5. Value before color: value (light and dark) is what communicates depth and form, so judge the value structure before the palette. Color choice matters less than value. In non-photorealistic work, color substitution (a pink sky, purple grass) is fine and can be a strength when the values are right and the color combination is pleasing. A consistent palette is not a strength by itself.
 A top-level painting does not need every quality, but it must be dominant in most of them.`;
 
 const SMI_CLASS_RUBRICS = {
@@ -262,12 +276,12 @@ Weak RC1 paintings have few elements or principles of design, no advanced techni
 
   2: `CLASS RC2: STYLIZED REPRESENTATION (real-world objects clearly recognizable, but not realism)
 In addition to the shared criteria, the strongest RC2 paintings have:
-- Confident changes from reality: colors may be substituted (a red sky, purple grass) and it still works because the values carry the shapes; forms may be exaggerated (smaller heads, longer necks).
+- Confident changes from reality: colors may be substituted (a red sky, purple grass, grass that is not green) and it still works because the values carry the shapes and the color combination is pleasing; forms may be exaggerated (smaller heads, longer necks).
 - Edges that create depth: soft and hard lines tell the viewer what is near and what is far.
 - Painterly, creative handling throughout, and never realistic at any distance.
 - Layering and double imagery: for example the ghost of a girl on a hay wagon that you only notice on a closer look.
 - Some abstraction mixed in: lines that don't connect to anything real but add interest.
-- A consistent palette that builds the overall mood.
+- Strong value structure: depth and form read clearly through light and dark, whatever the colors.
 Strong RC2 paintings also show much of the command of design and technique expected in realism. A very dark subject can still be top-level when it is masterfully executed and emotionally powerful.`,
 
   3: `CLASS RC3: PHOTOREALISM (every element meant to look as in a photograph, in real-world colors; no intentional stylization)
@@ -307,33 +321,32 @@ ${SMI_NO_ARTIST_RULES}
   "slightly_more" = the painting is a little stronger
   "more"          = the painting is clearly stronger
   "much_more"     = the painting is far stronger
-- Give a one-sentence reason for each judgment that refers to the rubric.
+- For each anchor, FIRST write a one-sentence reason comparing the two paintings using the rubric, THEN choose the judgment that matches your reason. The judgment must agree with the reason: if your reason says the two are equal or nearly identical, the judgment must be "about_same"; if it says the painting is weaker, the judgment must be one of the "less" options; if stronger, one of the "more" options.
 - Do NOT give any numeric score, rating, or level anywhere in your answer.
 
 Return ONLY valid JSON in exactly this shape, with all five anchors in order:
 {
   "comparisons": [
-    { "anchor": 1, "judgment": "much_more", "reason": "..." },
-    { "anchor": 2, "judgment": "more", "reason": "..." },
-    { "anchor": 3, "judgment": "slightly_more", "reason": "..." },
-    { "anchor": 4, "judgment": "less", "reason": "..." },
-    { "anchor": 5, "judgment": "much_less", "reason": "..." }
+    { "anchor": 1, "reason": "...", "judgment": "much_more" },
+    { "anchor": 2, "reason": "...", "judgment": "more" },
+    { "anchor": 3, "reason": "...", "judgment": "slightly_more" },
+    { "anchor": 4, "reason": "...", "judgment": "less" },
+    { "anchor": 5, "reason": "...", "judgment": "much_less" }
   ],
   "summary": "Two or three sentences describing the painting's strengths and weaknesses in plain language, with no numbers."
 }`;
 }
 
 // Builds the version stamp stored with every SMI score.
-function buildSMIVersionStamp() {
-  const modelConfig = readModelConfig();
-  if (!modelConfig || !modelConfig.activeModel) {
-    throw smiError(310, "buildSMIVersionStamp: no active AI model is configured");
+function buildSMIVersionStamp(model) {
+  if (typeof model !== "string" || model.length === 0) {
+    throw smiError(310, "buildSMIVersionStamp: model is missing");
   }
   if (anchorSetHash === null) {
     throw smiError(301, "buildSMIVersionStamp: anchorSetHash is missing — anchors were not initialized");
   }
   return {
-    model: modelConfig.activeModel,
+    model,
     promptVersion: SMI_PROMPT_VERSION,
     rubricVersion: SMI_RUBRIC_VERSION,
     anchorSet: anchorSetHash,
@@ -356,7 +369,7 @@ function assertAnchorsReady(callerName) {
 
 // One AI call: decides the Representational Class. The AI answers two yes/no
 // questions; this code turns the answers into the class.
-async function classifyRepresentationalClass(subjectBase64, title) {
+async function classifyRepresentationalClass(subjectBase64, title, model) {
   if (typeof subjectBase64 !== "string" || subjectBase64.length === 0) {
     throw smiError(302, "classifyRepresentationalClass: subjectBase64 is missing");
   }
@@ -368,7 +381,7 @@ async function classifyRepresentationalClass(subjectBase64, title) {
     { type: "image_url", image_url: { url: `data:image/jpeg;base64,${subjectBase64}` } },
     { type: "text", text: `TITLE: ${title.trim()}\n\n${SMI_CLASSIFY_PROMPT}` }
   ];
-  const aiResponse = await callAIForSMI("class step", [{ role: "user", content }], 1000, 312);
+  const aiResponse = await callAIForSMI("class step", model, [{ role: "user", content }], 1000, 312);
 
   if (aiResponse === null || typeof aiResponse !== "object") {
     throw smiError(312, "classifyRepresentationalClass: AI did not return a JSON object");
@@ -393,10 +406,10 @@ async function classifyRepresentationalClass(subjectBase64, title) {
 
 // Class decision with a check: ask twice; if the two answers disagree, ask a
 // third time and take the median class (if all three differ, that is RC2).
-async function decideRepresentationalClass(subjectBase64, title, label) {
+async function decideRepresentationalClass(subjectBase64, title, label, model) {
   const firstTwo = await Promise.all([
-    classifyRepresentationalClass(subjectBase64, title),
-    classifyRepresentationalClass(subjectBase64, title)
+    classifyRepresentationalClass(subjectBase64, title, model),
+    classifyRepresentationalClass(subjectBase64, title, model)
   ]);
   const answers = [...firstTwo];
   answers.forEach((a, idx) => console.log(`SMI ${label}: class call ${idx + 1} → RC${a.rc} — ${a.reason}`));
@@ -406,7 +419,7 @@ async function decideRepresentationalClass(subjectBase64, title, label) {
   }
 
   console.warn(`SMI ${label}: CLASS DISAGREEMENT — RC${answers[0].rc} vs RC${answers[1].rc}; asking a third time`);
-  const third = await classifyRepresentationalClass(subjectBase64, title);
+  const third = await classifyRepresentationalClass(subjectBase64, title, model);
   answers.push(third);
   console.log(`SMI ${label}: class call 3 → RC${third.rc} — ${third.reason}`);
 
@@ -418,7 +431,7 @@ async function decideRepresentationalClass(subjectBase64, title, label) {
 }
 
 // One scoring run: returns the validated comparisons + summary. Never returns a number.
-async function runSMIPairwiseComparison(subjectBase64, title, rc) {
+async function runSMIPairwiseComparison(subjectBase64, title, rc, model) {
   if (typeof subjectBase64 !== "string" || subjectBase64.length === 0) {
     throw smiError(302, "runSMIPairwiseComparison: subjectBase64 is missing");
   }
@@ -439,7 +452,7 @@ async function runSMIPairwiseComparison(subjectBase64, title, rc) {
   content.push({ type: "image_url", image_url: { url: `data:image/jpeg;base64,${subjectBase64}` } });
   content.push({ type: "text", text: buildSMIPairwisePrompt(rc) });
 
-  const aiResponse = await callAIForSMI("scoring run", [{ role: "user", content }], 2000, 313);
+  const aiResponse = await callAIForSMI("scoring run", model, [{ role: "user", content }], 2000, 313);
 
   if (aiResponse === null || typeof aiResponse !== "object") {
     throw smiError(313, "runSMIPairwiseComparison: AI did not return a JSON object");
@@ -565,7 +578,7 @@ function roundSMIToQuarter(value) {
 // class's anchors; unrounded scores averaged, then rounded to 0.25.
 // Differences between runs are logged, not flagged. A run that contradicts itself is
 // scored as the median of its votes, logged, and marked in the result; it never fails.
-async function computeSMI(subjectBase64, title, label) {
+async function computeSMI(subjectBase64, title, label, model) {
   if (typeof label !== "string" || label.length === 0) {
     throw smiError(399, "computeSMI: label is missing");
   }
@@ -573,15 +586,15 @@ async function computeSMI(subjectBase64, title, label) {
     throw smiError(304, `computeSMI (${label}): title is missing`);
   }
   assertAnchorsReady("computeSMI");
-  const version = buildSMIVersionStamp();
+  const version = buildSMIVersionStamp(model);
 
-  const classification = await decideRepresentationalClass(subjectBase64, title, label);
+  const classification = await decideRepresentationalClass(subjectBase64, title, label, model);
   const rc = classification.rc;
   console.log(`SMI ${label}: class decided RC${rc}`);
 
   const runPromises = [];
   for (let r = 0; r < SMI_RUNS; r++) {
-    runPromises.push(runSMIPairwiseComparison(subjectBase64, title, rc));
+    runPromises.push(runSMIPairwiseComparison(subjectBase64, title, rc, model));
   }
   const runs = await Promise.all(runPromises);
 
@@ -1844,7 +1857,7 @@ app.post("/analyze-smi", async (req, res) => {
 
     let result;
     try {
-      result = await computeSMI(processedImageBase64, artTitle, `"${artTitle}" by ${artistName}`);
+      result = await computeSMI(processedImageBase64, artTitle, `"${artTitle}" by ${artistName}`, getActiveSMIModel());
     } catch (err) {
       if (err.smiCode !== undefined) {
         const httpStatus = err.smiCode === 301 ? 503 : 500;
@@ -1868,6 +1881,65 @@ app.post("/analyze-smi", async (req, res) => {
 
   } catch (error) {
     return sendSMIError(res, 500, 399, `unexpected error in /analyze-smi: ${error.stack}`);
+  }
+});
+
+// ====================================================================================
+// SMI ANCHOR TEST (Maintenance): score each anchor as if it were a customer painting,
+// on a named AI model, without changing the site's active model.
+// ====================================================================================
+
+// The engines the anchor test runs on: every model the Admin model picker allows.
+app.get("/api/smi/anchor-test/models", (req, res) => {
+  res.json({ models: VALID_AI_MODELS });
+});
+
+// Scores one anchor (e.g. "rc2_4") on one model through the full normal SMI pipeline.
+app.post("/api/smi/anchor-test/run", async (req, res) => {
+  const { model, anchor } = req.body;
+  if (typeof model !== "string" || !VALID_AI_MODELS.includes(model)) {
+    return sendSMIError(res, 400, 310, `anchor test: invalid model "${model}"`);
+  }
+  if (typeof anchor !== "string") {
+    return sendSMIError(res, 400, 399, "anchor test: anchor name is missing");
+  }
+  const match = anchor.match(/^rc([1-3])_([1-5])$/);
+  if (match === null) {
+    return sendSMIError(res, 400, 399, `anchor test: invalid anchor name "${anchor}"`);
+  }
+  const expectedClass = parseInt(match[1], 10);
+  const expectedLevel = parseInt(match[2], 10);
+
+  try {
+    assertAnchorsReady("anchor test");
+  } catch (err) {
+    return sendSMIError(res, 503, 301, err.message);
+  }
+
+  try {
+    // Same image the scorer sees as the anchor; title "Untitled" so the file name
+    // (which reveals class and level) is never shown to the AI.
+    const subjectBase64 = anchorImages[expectedClass][expectedLevel].base64;
+    const result = await computeSMI(subjectBase64, "Untitled", `anchor test ${anchor} on ${model}`, model);
+    res.json({
+      anchor,
+      model,
+      expectedClass,
+      expectedLevel,
+      smi: result.smi,
+      rc: result.rc,
+      rcVotes: result.rcVotes,
+      rcDisagreement: result.rcDisagreement,
+      contradiction: result.contradiction,
+      contradictionDetail: result.contradictionDetail,
+      runRawScores: result.runRawScores,
+      version: result.version
+    });
+  } catch (err) {
+    if (err.smiCode !== undefined) {
+      return sendSMIError(res, err.smiCode === 301 ? 503 : 500, err.smiCode, `anchor test ${anchor} on ${model}: ${err.message}`);
+    }
+    return sendSMIError(res, 500, 399, `anchor test ${anchor} on ${model}: uncoded error: ${err.stack}`);
   }
 });
 
@@ -3691,7 +3763,7 @@ app.post('/api/batch/process-record', async (req, res) => {
 
     if (mode.smi) {
       console.log(`Record ${id}: running SMI...`);
-      const smiResult = await computeSMI(processedImageBase64, record.title, `record ${id}`);
+      const smiResult = await computeSMI(processedImageBase64, record.title, `record ${id}`, getActiveSMIModel());
       result.smi = smiResult.smi;
       result.smi_rc = smiResult.rc;
       result.smi_rc_votes = smiResult.rcVotes;
