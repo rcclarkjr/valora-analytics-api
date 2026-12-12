@@ -97,7 +97,7 @@ const DEFAULT_TEMPERATURE = 0.0;
 // MODEL CONFIGURATION
 // ====================
 
-const VALID_AI_MODELS = ["gpt-4o", "gpt-4.1", "gpt-4.1-mini", "claude-sonnet-5-5"];
+const VALID_AI_MODELS = ["claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5", "claude-fable-5-2"];
 const MODEL_CONFIG_PATH = '/mnt/data/model_config.json';
 
 function readModelConfig() {
