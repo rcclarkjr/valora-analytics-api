@@ -4167,7 +4167,11 @@ function anchorFinderSleep(ms) {
 
 // One Sonnet call with images. Returns { json, usage }. Same request shape as
 // callClaude (no temperature; max_tokens + 16000 for thinking).
-async function anchorFinderCallAI(content, maxTokens, stage) {
+// addCost(usage, stage) records the cost of each call in the caller's job.
+async function anchorFinderCallAI(content, maxTokens, stage, addCost) {
+  if (typeof addCost !== "function") {
+    throw new Error(`anchorFinderCallAI (${stage}): addCost function is missing`);
+  }
   if (!ANTHROPIC_API_KEY) {
     throw new Error("anchorFinderCallAI: Anthropic API key not found");
   }
@@ -4213,7 +4217,7 @@ async function anchorFinderCallAI(content, maxTokens, stage) {
       throw new Error(`anchorFinderCallAI (${stage}): response has no token usage`);
     }
     // Count the cost before checking the answer: a bad answer is still billed.
-    anchorFinderAddCost(usage, stage);
+    addCost(usage, stage);
 
     const textBlock = response.data.content.find(block => block.type === "text");
     if (textBlock === undefined || textBlock.text === "") {
@@ -4327,7 +4331,7 @@ async function anchorFinderClassTask(recordId) {
   const { json } = await anchorFinderCallAI([
     { type: "image_url", image_url: { url: `data:image/jpeg;base64,${base64}` } },
     { type: "text", text: `TITLE: ${title}\n\n${SMI_CLASSIFY_PROMPT}` }
-  ], 1000, "class");
+  ], 1000, "class", anchorFinderAddCost);
   if (typeof json.photorealism !== "boolean") throw new Error(`class (record ${recordId}): photorealism must be true or false`);
   if (typeof json.recognizable !== "boolean") throw new Error(`class (record ${recordId}): recognizable must be true or false`);
   if (typeof json.reason !== "string" || json.reason.trim().length === 0) throw new Error(`class (record ${recordId}): reason missing`);
@@ -4365,7 +4369,7 @@ async function anchorFinderRoughTask(recordId) {
   const { json } = await anchorFinderCallAI([
     { type: "image_url", image_url: { url: `data:image/jpeg;base64,${base64}` } },
     { type: "text", text: `TITLE: ${title}\n\n${anchorFinderRoughPrompt(classResult.rc)}` }
-  ], 1000, "rough");
+  ], 1000, "rough", anchorFinderAddCost);
   if (typeof json.score !== "number" || json.score < 1 || json.score > 5) {
     throw new Error(`rough (record ${recordId}): score must be a number from 1 to 5, got ${json.score}`);
   }
@@ -4384,7 +4388,7 @@ async function anchorFinderPairTask(pairIndex) {
     { type: "text", text: `PAINTING TO JUDGE (title: ${anchorFinderItemTitle(pair.judge)}):` },
     { type: "image_url", image_url: { url: `data:image/jpeg;base64,${judgeBase64}` } },
     { type: "text", text: buildSMIPairwisePrompt(pair.rc) }
-  ], 1500, "tournament");
+  ], 1500, "tournament", anchorFinderAddCost);
   if (!Object.prototype.hasOwnProperty.call(SMI_JUDGMENT_STRENGTH, json.judgment)) {
     throw new Error(`tournament (pair ${pairIndex}): invalid judgment "${json.judgment}"`);
   }
@@ -4781,6 +4785,791 @@ app.get("/api/anchor-finder/results", (req, res) => {
   }
 });
 
+// ====================
+// SMI ANCHOR FINDER v2 (deeper run; maintenance tool)
+// ====================
+// Builds on the finished run 1 (its class and rough-score results are reused).
+//   Stage "retry":      run 1's failed class calls, retried (class + rough score).
+//   Stage "lock":       per class, a pool of candidates (20 nearest each level +
+//                       the 5 current anchors) gets the class question 3 times.
+//                       Only items given their class all 3 times are "locked".
+//   Shortlist:          per class, 13 locked records nearest each level (65) + the
+//                       5 current anchors = about 70.
+//   Stage "tournament": every pair compared twice, left/right swapped.
+//   Stage "select":     no AI. Tries many 5-anchor sets per class, scores every
+//                       other shortlisted painting with the real SMI placement
+//                       (placeSMIFromComparisons) using the judgments already in
+//                       hand, and ranks the sets.
+// Engine: Sonnet 5.5 only. Nothing replaces the anchors automatically.
+
+const AFV2_STATE_PATH = path.join(ANCHOR_FINDER_DIR, "v2_state.json");
+const AFV2_LOCK_POOL_PER_LEVEL = 20;
+const AFV2_LOCK_CALLS = 3;
+const AFV2_SHORTLIST_PER_LEVEL = 13;
+const AFV2_ESTIMATE_USD = 155;                  // estimate given to Robert
+const AFV2_STOP_USD = AFV2_ESTIMATE_USD * 1.4;  // Robert: stop only past +40%
+const AFV2_MIN_CONSISTENCY = 0.75;              // to be eligible as an anchor
+const AFV2_EXHAUSTIVE_LIMIT = 50000;            // try every set if there are this few
+const AFV2_RANDOM_SETS = 100000;                // otherwise this many random sets
+const AFV2_INVERSION_WEIGHT = 0.5;              // set score = MAE + 0.5 x out-of-order rate
+
+let afv2State = null;
+let afv2LoopRunning = false;
+let afv2LastSave = 0;
+const afv2ImageCache = new Map();
+
+function afv2Save(force) {
+  if (afv2State === null) throw new Error("afv2Save: no v2 state to save");
+  const now = Date.now();
+  if (force !== true && now - afv2LastSave < 10000) return;
+  afv2State.updatedAt = new Date().toISOString();
+  fs.mkdirSync(ANCHOR_FINDER_DIR, { recursive: true });
+  const tmp = `${AFV2_STATE_PATH}.tmp`;
+  fs.writeFileSync(tmp, JSON.stringify(afv2State));
+  fs.renameSync(tmp, AFV2_STATE_PATH);
+  afv2LastSave = now;
+}
+
+function afv2Load() {
+  if (afv2State !== null) return afv2State;
+  if (!fs.existsSync(AFV2_STATE_PATH)) return null;
+  afv2State = JSON.parse(fs.readFileSync(AFV2_STATE_PATH, "utf8"));
+  return afv2State;
+}
+
+function afv2OnStartup() {
+  const state = afv2Load();
+  if (state !== null && state.status === "running") {
+    state.status = "paused";
+    state.pauseReason = "The server restarted while the job was running. Press Resume to continue.";
+    afv2Save(true);
+    console.log("Anchor finder v2: job was running at shutdown; marked paused");
+  }
+}
+
+function afv2Pause(reason) {
+  afv2State.status = "paused";
+  afv2State.pauseReason = reason;
+  console.warn(`Anchor finder v2 PAUSED: ${reason}`);
+  afv2Save(true);
+}
+
+function afv2AddCost(usage, stage) {
+  const usd = usage.input_tokens * ANCHOR_FINDER_USD_PER_INPUT_TOKEN + usage.output_tokens * ANCHOR_FINDER_USD_PER_OUTPUT_TOKEN;
+  const cost = afv2State.cost;
+  cost.usd += usd;
+  cost.calls += 1;
+  if (cost.byStage[stage] === undefined) {
+    throw new Error(`afv2AddCost: unknown stage ${stage}`);
+  }
+  cost.byStage[stage].calls += 1;
+  cost.byStage[stage].usd += usd;
+}
+
+// Class and rough score of a record: run 1's result, or this run's retry result.
+function afv2Class(recordId) {
+  const retried = afv2State.retryClass[recordId];
+  if (retried !== undefined) return retried;
+  return afv2State.run1.classResults[recordId];
+}
+function afv2Rough(recordId) {
+  const retried = afv2State.retryRough[recordId];
+  if (retried !== undefined) return retried;
+  return afv2State.run1.roughResults[recordId];
+}
+
+// ---- Cost projection (recomputed after every call) ----
+// Remaining calls of each stage x that stage's average cost so far. A stage with
+// fewer than 20 calls yet uses its prior: run 1's measured cost for that kind of call.
+function afv2RemainingCalls() {
+  const s = afv2State;
+  const remaining = { retry: 0, lock: 0, tournament: 0 };
+  remaining.retry = afv2Pending("retryClass").length + afv2Pending("retryRough").length;
+  if (s.lockPool === null) {
+    remaining.lock = 3 * (5 * AFV2_LOCK_POOL_PER_LEVEL + 5) * AFV2_LOCK_CALLS;
+  } else {
+    remaining.lock = afv2Pending("lock").length;
+  }
+  if (s.pairs.length === 0) {
+    const n = 5 * AFV2_SHORTLIST_PER_LEVEL + 5;
+    remaining.tournament = 3 * n * (n - 1);
+  } else {
+    remaining.tournament = afv2Pending("tournament").length;
+  }
+  return remaining;
+}
+
+function afv2Project() {
+  const s = afv2State;
+  const remaining = afv2RemainingCalls();
+  let projected = s.cost.usd;
+  ["retry", "lock", "tournament"].forEach(stage => {
+    const st = s.cost.byStage[stage];
+    const perCall = st.calls >= 20 ? st.usd / st.calls : s.cost.priorPerCall[stage];
+    projected += remaining[stage] * perCall;
+  });
+  s.cost.projectedUsd = projected;
+  return projected;
+}
+
+function afv2CheckCost() {
+  const s = afv2State;
+  const projected = afv2Project();
+  if (s.costOverride === true) return;
+  if (s.cost.usd > AFV2_STOP_USD) {
+    afv2Pause(`Spend so far ($${s.cost.usd.toFixed(2)}) passed $${AFV2_STOP_USD.toFixed(0)} (estimate +40%).`);
+  } else if (projected > AFV2_STOP_USD && s.cost.calls >= 40) {
+    afv2Pause(`Projected total $${projected.toFixed(0)} is above $${AFV2_STOP_USD.toFixed(0)} (estimate +40%).`);
+  }
+}
+
+// ---- Items ----
+
+async function afv2ItemImage(key) {
+  if (afv2ImageCache.has(key)) return afv2ImageCache.get(key);
+  let base64;
+  if (key.startsWith("a:")) {
+    const m = key.match(/^a:rc([1-3])_([1-5])$/);
+    if (!m) throw new Error(`afv2ItemImage: bad anchor key ${key}`);
+    const anchor = anchorImages[parseInt(m[1])][parseInt(m[2])];
+    if (anchor === undefined) throw new Error(`afv2ItemImage: anchor ${key} is not loaded`);
+    base64 = anchor.base64;
+  } else {
+    base64 = await anchorFinderRecordImage(parseInt(key.slice(1)));
+  }
+  afv2ImageCache.set(key, base64);
+  return base64;
+}
+
+function afv2ItemTitle(key) {
+  if (key.startsWith("a:")) return "Untitled";
+  const title = afv2State.run1.titles[key.slice(1)];
+  if (typeof title !== "string" || title.trim().length === 0) {
+    throw new Error(`afv2ItemTitle: title missing for ${key}`);
+  }
+  return title.trim();
+}
+
+function afv2ItemClass(key) {
+  if (key.startsWith("a:")) return parseInt(key.charAt(4));
+  const c = afv2Class(parseInt(key.slice(1)));
+  if (c === undefined) throw new Error(`afv2ItemClass: no class for ${key}`);
+  return c.rc;
+}
+
+async function afv2AskClass(key, stage) {
+  const base64 = await afv2ItemImage(key);
+  const { json } = await anchorFinderCallAI([
+    { type: "image_url", image_url: { url: `data:image/jpeg;base64,${base64}` } },
+    { type: "text", text: `TITLE: ${afv2ItemTitle(key)}\n\n${SMI_CLASSIFY_PROMPT}` }
+  ], 1000, stage, afv2AddCost);
+  if (typeof json.photorealism !== "boolean") throw new Error(`class (${key}): photorealism must be true or false`);
+  if (typeof json.recognizable !== "boolean") throw new Error(`class (${key}): recognizable must be true or false`);
+  if (typeof json.reason !== "string" || json.reason.trim().length === 0) throw new Error(`class (${key}): reason missing`);
+  return { rc: json.photorealism === true ? 3 : (json.recognizable === true ? 2 : 1), reason: json.reason.trim() };
+}
+
+// ---- Tasks ----
+
+async function afv2RetryClassTask(recordId) {
+  afv2State.retryClass[recordId] = await afv2AskClass(`r${recordId}`, "retry");
+}
+
+async function afv2RetryRoughTask(recordId) {
+  const c = afv2Class(recordId);
+  const base64 = await afv2ItemImage(`r${recordId}`);
+  const { json } = await anchorFinderCallAI([
+    { type: "image_url", image_url: { url: `data:image/jpeg;base64,${base64}` } },
+    { type: "text", text: `TITLE: ${afv2ItemTitle(`r${recordId}`)}\n\n${anchorFinderRoughPrompt(c.rc)}` }
+  ], 1000, "retry", afv2AddCost);
+  if (typeof json.score !== "number" || json.score < 1 || json.score > 5) {
+    throw new Error(`rough (record ${recordId}): score must be a number from 1 to 5, got ${json.score}`);
+  }
+  if (typeof json.reason !== "string" || json.reason.trim().length === 0) throw new Error(`rough (record ${recordId}): reason missing`);
+  afv2State.retryRough[recordId] = { score: json.score, reason: json.reason.trim() };
+}
+
+// Lock task item = "key#n" (n = 0, 1, 2).
+async function afv2LockTask(item) {
+  const [key, nText] = item.split("#");
+  const result = await afv2AskClass(key, "lock");
+  if (afv2State.lockVotes[key] === undefined) afv2State.lockVotes[key] = {};
+  afv2State.lockVotes[key][nText] = result.rc;
+}
+
+async function afv2PairTask(pairIndex) {
+  const pair = afv2State.pairs[pairIndex];
+  if (pair === undefined) throw new Error(`tournament: pair ${pairIndex} missing`);
+  const refBase64 = await afv2ItemImage(pair.ref);
+  const judgeBase64 = await afv2ItemImage(pair.judge);
+  const { json } = await anchorFinderCallAI([
+    { type: "text", text: "REFERENCE painting:" },
+    { type: "image_url", image_url: { url: `data:image/jpeg;base64,${refBase64}` } },
+    { type: "text", text: `PAINTING TO JUDGE (title: ${afv2ItemTitle(pair.judge)}):` },
+    { type: "image_url", image_url: { url: `data:image/jpeg;base64,${judgeBase64}` } },
+    { type: "text", text: buildSMIPairwisePrompt(pair.rc) }
+  ], 1500, "tournament", afv2AddCost);
+  if (!Object.prototype.hasOwnProperty.call(SMI_JUDGMENT_STRENGTH, json.judgment)) {
+    throw new Error(`tournament (pair ${pairIndex}): invalid judgment "${json.judgment}"`);
+  }
+  if (typeof json.reason !== "string" || json.reason.trim().length === 0) throw new Error(`tournament (pair ${pairIndex}): reason missing`);
+  afv2State.pairResults[pairIndex] = { judgment: json.judgment, strength: SMI_JUDGMENT_STRENGTH[json.judgment], reason: json.reason.trim() };
+}
+
+// ---- Pools ----
+
+function afv2Nearest(candidates, perLevel) {
+  const chosen = new Set();
+  for (let level = 1; level <= 5; level++) {
+    candidates
+      .filter(id => !chosen.has(id))
+      .sort((a, b) => {
+        const da = Math.abs(afv2Rough(a).score - level);
+        const db = Math.abs(afv2Rough(b).score - level);
+        return da !== db ? da - db : a - b;
+      })
+      .slice(0, perLevel)
+      .forEach(id => chosen.add(id));
+  }
+  return [...chosen];
+}
+
+function afv2BuildLockPool() {
+  const s = afv2State;
+  s.lockPool = { 1: [], 2: [], 3: [] };
+  for (let rc = 1; rc <= 3; rc++) {
+    const candidates = s.run1.recordIds.filter(id => {
+      const c = afv2Class(id);
+      return c !== undefined && c.rc === rc && afv2Rough(id) !== undefined;
+    });
+    const keys = afv2Nearest(candidates, AFV2_LOCK_POOL_PER_LEVEL).map(id => `r${id}`);
+    for (let level = 1; level <= 5; level++) keys.push(`a:rc${rc}_${level}`);
+    s.lockPool[rc] = keys;
+  }
+  console.log(`Anchor finder v2 lock pool: RC1 ${s.lockPool[1].length}, RC2 ${s.lockPool[2].length}, RC3 ${s.lockPool[3].length}`);
+}
+
+function afv2IsLocked(key) {
+  const votes = afv2State.lockVotes[key];
+  if (votes === undefined) return false;
+  const values = [];
+  for (let n = 0; n < AFV2_LOCK_CALLS; n++) {
+    if (votes[n] === undefined) return false;
+    values.push(votes[n]);
+  }
+  const rc = afv2ItemClass(key);
+  return values.every(v => v === rc);
+}
+
+function afv2BuildShortlist() {
+  const s = afv2State;
+  s.shortlist = { 1: [], 2: [], 3: [] };
+  s.pairs = [];
+  for (let rc = 1; rc <= 3; rc++) {
+    const lockedRecords = s.lockPool[rc]
+      .filter(k => !k.startsWith("a:") && afv2IsLocked(k))
+      .map(k => parseInt(k.slice(1)));
+    const keys = afv2Nearest(lockedRecords, AFV2_SHORTLIST_PER_LEVEL).map(id => `r${id}`);
+    for (let level = 1; level <= 5; level++) keys.push(`a:rc${rc}_${level}`);
+    s.shortlist[rc] = keys;
+    for (let i = 0; i < keys.length; i++) {
+      for (let j = i + 1; j < keys.length; j++) {
+        s.pairs.push({ rc, ref: keys[i], judge: keys[j] });
+        s.pairs.push({ rc, ref: keys[j], judge: keys[i] });
+      }
+    }
+  }
+  console.log(`Anchor finder v2 shortlist: RC1 ${s.shortlist[1].length}, RC2 ${s.shortlist[2].length}, RC3 ${s.shortlist[3].length}; ${s.pairs.length} pair calls`);
+}
+
+// ---- Runner ----
+
+function afv2Pending(stage) {
+  const s = afv2State;
+  const failed = new Set(s.failures.filter(f => f.stage === stage).map(f => String(f.item)));
+  if (stage === "retryClass") {
+    return s.run1FailedClassIds.filter(id => s.retryClass[id] === undefined && !failed.has(String(id)));
+  }
+  if (stage === "retryRough") {
+    return s.run1FailedClassIds.filter(id => s.retryClass[id] !== undefined && s.retryRough[id] === undefined && !failed.has(String(id)));
+  }
+  if (stage === "lock") {
+    if (s.lockPool === null) return [];
+    const items = [];
+    [1, 2, 3].forEach(rc => s.lockPool[rc].forEach(key => {
+      for (let n = 0; n < AFV2_LOCK_CALLS; n++) {
+        const votes = s.lockVotes[key];
+        const item = `${key}#${n}`;
+        if ((votes === undefined || votes[n] === undefined) && !failed.has(item)) items.push(item);
+      }
+    }));
+    return items;
+  }
+  if (stage === "tournament") {
+    const items = [];
+    s.pairs.forEach((p, idx) => {
+      if (s.pairResults[idx] === undefined && !failed.has(String(idx))) items.push(idx);
+    });
+    return items;
+  }
+  throw new Error(`afv2Pending: unknown stage ${stage}`);
+}
+
+async function afv2RunStage(stage, taskFn) {
+  const tasks = afv2Pending(stage);
+  let next = 0;
+  let consecutiveFailures = 0;
+  const worker = async () => {
+    while (afv2State.status === "running" && next < tasks.length) {
+      const item = tasks[next++];
+      try {
+        await taskFn(item);
+        consecutiveFailures = 0;
+      } catch (err) {
+        consecutiveFailures++;
+        afv2State.failures.push({ stage, item, error: err.message, at: new Date().toISOString() });
+        console.error(`Anchor finder v2 ${stage} ${item} FAILED: ${err.message}`);
+        if (consecutiveFailures >= ANCHOR_FINDER_MAX_CONSECUTIVE_FAILURES && afv2State.status === "running") {
+          afv2Pause(`${consecutiveFailures} calls in a row failed. Last error: ${err.message}`);
+        }
+      }
+      if (afv2State.status === "running") afv2CheckCost();
+      afv2Save(false);
+    }
+  };
+  const workers = [];
+  for (let w = 0; w < ANCHOR_FINDER_CONCURRENCY; w++) workers.push(worker());
+  await Promise.all(workers);
+  afv2Save(true);
+}
+
+async function afv2RunLoop() {
+  if (afv2LoopRunning) return;
+  afv2LoopRunning = true;
+  const s = afv2State;
+  try {
+    while (s.status === "running") {
+      if (s.stage === "retry") {
+        await afv2RunStage("retryClass", afv2RetryClassTask);
+        if (s.status === "running") await afv2RunStage("retryRough", afv2RetryRoughTask);
+        if (s.status === "running") { afv2BuildLockPool(); s.stage = "lock"; afv2Save(true); }
+      } else if (s.stage === "lock") {
+        await afv2RunStage("lock", afv2LockTask);
+        if (s.status === "running") { afv2BuildShortlist(); s.stage = "tournament"; afv2Save(true); }
+      } else if (s.stage === "tournament") {
+        await afv2RunStage("tournament", afv2PairTask);
+        if (s.status === "running") { s.stage = "select"; afv2Save(true); }
+      } else if (s.stage === "select") {
+        const selection = [];
+        for (const rc of [1, 2, 3]) selection.push(await afv2SelectForClass(rc));
+        s.selection = selection;
+        s.stage = "done";
+        s.status = "done";
+        s.pauseReason = null;
+        afv2Save(true);
+        console.log(`Anchor finder v2 FINISHED. Cost $${s.cost.usd.toFixed(2)} over ${s.cost.calls} calls`);
+      } else {
+        throw new Error(`afv2RunLoop: unknown stage ${s.stage}`);
+      }
+    }
+  } catch (err) {
+    afv2Pause(`Stopped by an error: ${err.message}`);
+  } finally {
+    afv2LoopRunning = false;
+  }
+}
+
+// ---- Ranking and set selection (no AI) ----
+
+const AFV2_STRENGTH_LABEL = {};
+Object.keys(SMI_JUDGMENT_STRENGTH).forEach(label => { AFV2_STRENGTH_LABEL[SMI_JUDGMENT_STRENGTH[label]] = label; });
+
+// Tournament ranking from both orders (least squares) + consistency per item.
+function afv2RankClass(rc) {
+  const s = afv2State;
+  const keys = s.shortlist[rc];
+  const judgments = {};  // "ref|judge" -> strength (judge vs ref)
+  const byItem = {};
+  const x = {};
+  keys.forEach(k => { byItem[k] = []; x[k] = 0; });
+  s.pairs.forEach((p, idx) => {
+    if (p.rc !== rc || s.pairResults[idx] === undefined) return;
+    const e = { ref: p.ref, judge: p.judge, d: s.pairResults[idx].strength };
+    judgments[`${p.ref}|${p.judge}`] = e.d;
+    byItem[p.ref].push(e);
+    byItem[p.judge].push(e);
+  });
+  for (let iter = 0; iter < 500; iter++) {
+    keys.forEach(k => {
+      if (byItem[k].length === 0) return;
+      let sum = 0;
+      byItem[k].forEach(e => { sum += (e.judge === k) ? x[e.ref] + e.d : x[e.judge] - e.d; });
+      x[k] = sum / byItem[k].length;
+    });
+    const mean = keys.reduce((a, k) => a + x[k], 0) / keys.length;
+    keys.forEach(k => { x[k] -= mean; });
+  }
+  const consistency = {};
+  keys.forEach(k => {
+    if (byItem[k].length === 0) return;
+    let agree = 0;
+    byItem[k].forEach(e => {
+      const predicted = x[e.judge] - x[e.ref];
+      if ((e.d > 0 && predicted > 0) || (e.d < 0 && predicted < 0) || (e.d === 0 && Math.abs(predicted) <= 0.25)) agree++;
+    });
+    consistency[k] = agree / byItem[k].length;
+  });
+  return { keys: keys.filter(k => byItem[k].length > 0), x, consistency, judgments, comparisons: Object.fromEntries(keys.map(k => [k, byItem[k].length])) };
+}
+
+function afv2Spearman(a, b) {
+  const rank = arr => {
+    const idx = arr.map((v, i) => [v, i]).sort((p, q) => p[0] - q[0]);
+    const r = new Array(arr.length);
+    let i = 0;
+    while (i < idx.length) {
+      let j = i;
+      while (j + 1 < idx.length && idx[j + 1][0] === idx[i][0]) j++;
+      for (let k = i; k <= j; k++) r[idx[k][1]] = (i + j) / 2;
+      i = j + 1;
+    }
+    return r;
+  };
+  const ra = rank(a), rb = rank(b);
+  const n = a.length;
+  const ma = ra.reduce((p, v) => p + v, 0) / n, mb = rb.reduce((p, v) => p + v, 0) / n;
+  let num = 0, da = 0, db = 0;
+  for (let i = 0; i < n; i++) {
+    num += (ra[i] - ma) * (rb[i] - mb);
+    da += (ra[i] - ma) ** 2;
+    db += (rb[i] - mb) ** 2;
+  }
+  if (da === 0 || db === 0) return null;
+  return num / Math.sqrt(da * db);
+}
+
+// Scores every other shortlisted painting against anchor set S (5 keys, weakest
+// first) with the real SMI placement. Run A = the painting judged against each
+// anchor (the real SMI order); run B = the swapped calls, reversed.
+function afv2EvaluateSet(S, rank, withExpected) {
+  const inSet = new Set(S);
+  const preds = [], positions = [], errors = [];
+  let runs = 0, inverted = 0, incomplete = 0;
+  const ax = S.map(k => rank.x[k]);
+  rank.keys.forEach(P => {
+    if (inSet.has(P)) return;
+    const runA = [], runB = [];
+    for (let k = 0; k < 5; k++) {
+      const dA = rank.judgments[`${S[k]}|${P}`];
+      const dB = rank.judgments[`${P}|${S[k]}`];
+      if (dA !== undefined) runA.push({ anchor: k + 1, judgment: AFV2_STRENGTH_LABEL[dA], strength: dA });
+      if (dB !== undefined) runB.push({ anchor: k + 1, judgment: AFV2_STRENGTH_LABEL[-dB], strength: -dB });
+    }
+    const raws = [];
+    [runA, runB].forEach(run => {
+      if (run.length !== 5) { incomplete++; return; }
+      const placed = placeSMIFromComparisons(run);
+      runs++;
+      if (placed.contradiction !== null) inverted++;
+      raws.push(placed.raw);
+    });
+    if (raws.length === 0) return;
+    const pred = roundSMIToQuarter(raws.reduce((a, b) => a + b, 0) / raws.length);
+    preds.push(pred);
+    positions.push(rank.x[P]);
+    if (withExpected) {
+      const px = rank.x[P];
+      let expected;
+      if (px <= ax[0]) expected = 1;
+      else if (px >= ax[4]) expected = 5;
+      else {
+        let k = 0;
+        while (!(px >= ax[k] && px <= ax[k + 1])) k++;
+        expected = (k + 1) + (px - ax[k]) / (ax[k + 1] - ax[k]);
+      }
+      errors.push(Math.abs(pred - expected));
+    }
+  });
+  const inversionRate = runs > 0 ? inverted / runs : null;
+  const mae = withExpected && errors.length > 0 ? errors.reduce((a, b) => a + b, 0) / errors.length : null;
+  const spearman = preds.length >= 3 ? afv2Spearman(preds, positions) : null;
+  const score = (mae !== null && inversionRate !== null) ? mae + AFV2_INVERSION_WEIGHT * inversionRate : null;
+  return { score, mae, inversionRate, spearman, scored: preds.length, runs, incomplete };
+}
+
+function afv2Describe(key, rank) {
+  const isAnchor = key.startsWith("a:");
+  const recordId = isAnchor ? null : parseInt(key.slice(1));
+  const votes = afv2State.lockVotes[key];
+  return {
+    key,
+    label: isAnchor ? `current anchor ${key.slice(2)}` : `record ${recordId}`,
+    recordId,
+    title: isAnchor ? "Untitled" : afv2State.run1.titles[recordId],
+    position: rank.x[key],
+    consistency: rank.consistency[key],
+    comparisons: rank.comparisons[key],
+    locked: afv2IsLocked(key),
+    lockVotes: votes === undefined ? [] : Object.keys(votes).sort().map(n => votes[n]),
+    imagePath: isAnchor ? `/anchors/${key.slice(2)}.jpg` : `/api/records/${recordId}/full-image`
+  };
+}
+
+async function afv2SelectForClass(rc) {
+  const rank = afv2RankClass(rc);
+  const result = { rc, note: null, eligibleCount: 0, setsTried: 0, method: null, winner: null, runnersUp: null, currentAnchors: null, ranking: [] };
+  if (rank.keys.length < 2) {
+    result.note = "Not enough compared items in this class.";
+    return result;
+  }
+  const lo = Math.min(...rank.keys.map(k => rank.x[k]));
+  const hi = Math.max(...rank.keys.map(k => rank.x[k]));
+  result.ranking = rank.keys
+    .map(k => ({ ...afv2Describe(k, rank), scaled: hi > lo ? 1 + 4 * (rank.x[k] - lo) / (hi - lo) : null }))
+    .sort((a, b) => a.position - b.position);
+
+  // Current anchors as a set (in their level order), for comparison.
+  const current = [1, 2, 3, 4, 5].map(l => `a:rc${rc}_${l}`);
+  if (current.every(k => rank.x[k] !== undefined)) {
+    const inOrder = current.every((k, i) => i === 0 || rank.x[k] > rank.x[current[i - 1]]);
+    const m = afv2EvaluateSet(current, rank, inOrder);
+    result.currentAnchors = { ...m, inOrder, anchors: current.map(k => afv2Describe(k, rank)) };
+  }
+
+  const eligible = rank.keys
+    .filter(k => afv2IsLocked(k) && rank.consistency[k] >= AFV2_MIN_CONSISTENCY)
+    .sort((a, b) => rank.x[a] - rank.x[b]);
+  result.eligibleCount = eligible.length;
+  if (eligible.length < 5) {
+    result.note = `Only ${eligible.length} items are class-locked with ${AFV2_MIN_CONSISTENCY * 100}%+ consistency, so no set can be chosen.`;
+    return result;
+  }
+
+  // Five groups by strength (equal counts); each set takes one item per group.
+  const buckets = [[], [], [], [], []];
+  eligible.forEach((k, i) => { buckets[Math.min(4, Math.floor(i * 5 / eligible.length))].push(k); });
+  const combos = buckets.reduce((p, b) => p * b.length, 1);
+
+  let best = null;
+  const consider = async S => {
+    const m = afv2EvaluateSet(S, rank, true);
+    result.setsTried++;
+    // Let other requests through now and then (this loop is pure computation).
+    if (result.setsTried % 500 === 0) await new Promise(resolve => setImmediate(resolve));
+    if (m.score === null) return;
+    if (best === null || m.score < best.metrics.score) best = { set: S, metrics: m };
+  };
+  if (combos <= AFV2_EXHAUSTIVE_LIMIT) {
+    result.method = `all ${combos} sets`;
+    const walk = async (level, chosen) => {
+      if (level === 5) { await consider(chosen); return; }
+      for (const k of buckets[level]) await walk(level + 1, [...chosen, k]);
+    };
+    await walk(0, []);
+  } else {
+    result.method = `${AFV2_RANDOM_SETS} random sets out of ${combos}`;
+    for (let i = 0; i < AFV2_RANDOM_SETS; i++) {
+      await consider(buckets.map(b => b[Math.floor(Math.random() * b.length)]));
+    }
+  }
+  if (best === null) {
+    result.note = "No set could be scored (missing comparisons).";
+    return result;
+  }
+  result.winner = { ...best.metrics, anchors: best.set.map(k => afv2Describe(k, rank)) };
+
+  // Runners-up: for each level, the 2 best swaps from that level's group.
+  result.runnersUp = [];
+  for (let level = 0; level < 5; level++) {
+    const swaps = buckets[level]
+      .filter(k => k !== best.set[level])
+      .map(k => {
+        const S = [...best.set];
+        S[level] = k;
+        return { key: k, metrics: afv2EvaluateSet(S, rank, true) };
+      })
+      .filter(sw => sw.metrics.score !== null)
+      .sort((a, b) => a.metrics.score - b.metrics.score)
+      .slice(0, 2)
+      .map(sw => ({ ...afv2Describe(sw.key, rank), setIfSwapped: sw.metrics }));
+    result.runnersUp.push({ level: level + 1, candidates: swaps });
+  }
+  return result;
+}
+
+function afv2StatusSummary() {
+  const s = afv2State;
+  const failuresByStage = { retryClass: 0, retryRough: 0, lock: 0, tournament: 0 };
+  s.failures.forEach(f => { failuresByStage[f.stage] += 1; });
+  const lockItems = s.lockPool === null ? null : [1, 2, 3].reduce((n, rc) => n + s.lockPool[rc].length, 0) * AFV2_LOCK_CALLS;
+  const lockDone = Object.values(s.lockVotes).reduce((n, v) => n + Object.keys(v).length, 0);
+  const lockedCount = s.lockPool === null ? null : [1, 2, 3].map(rc => s.lockPool[rc].filter(k => afv2IsLocked(k)).length);
+  return {
+    exists: true,
+    status: s.status,
+    stage: s.stage,
+    pauseReason: s.pauseReason,
+    startedAt: s.startedAt,
+    updatedAt: s.updatedAt,
+    retry: {
+      ids: s.run1FailedClassIds,
+      classDone: Object.keys(s.retryClass).length,
+      roughDone: Object.keys(s.retryRough).length
+    },
+    lock: { total: lockItems, done: lockDone, lockedPerClass: lockedCount },
+    shortlist: s.shortlist === null ? null : [1, 2, 3].map(rc => s.shortlist[rc].length),
+    pairsTotal: s.pairs.length,
+    pairsDone: Object.keys(s.pairResults).length,
+    failures: failuresByStage,
+    failureList: s.failures,
+    cost: {
+      usd: s.cost.usd,
+      calls: s.cost.calls,
+      byStage: s.cost.byStage,
+      projectedUsd: s.cost.projectedUsd,
+      estimateUsd: AFV2_ESTIMATE_USD,
+      stopUsd: AFV2_STOP_USD,
+      override: s.costOverride === true
+    }
+  };
+}
+
+// ---- Endpoints ----
+
+app.get("/api/anchor-finder-v2/status", (req, res) => {
+  try {
+    const run1 = anchorFinderLoad();
+    const run1Failures = run1 === null ? [] : run1.failures;
+    const state = afv2Load();
+    if (state === null) return res.json({ exists: false, run1Status: run1 === null ? null : run1.status, run1Failures });
+    res.json({ ...afv2StatusSummary(), run1Failures });
+  } catch (err) {
+    console.error("Anchor finder v2 status error:", err);
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.post("/api/anchor-finder-v2/start", (req, res) => {
+  try {
+    if (afv2Load() !== null) return res.status(409).json({ error: "A v2 job already exists. Resume it, or Reset it first." });
+    const run1 = anchorFinderLoad();
+    if (run1 === null || run1.status !== "done") {
+      return res.status(409).json({ error: "Run 1 must be finished first (its class and rough scores are reused)." });
+    }
+    assertAnchorsReady("anchor finder v2 start");
+    // Priors for the projection: run 1's measured cost per call.
+    const classPerCall = run1.cost.classUsd / run1.cost.classCalls;
+    const roughCalls = Object.keys(run1.roughResults).length;
+    const pairCalls = Object.keys(run1.pairResults).length;
+    if (pairCalls === 0) return res.status(409).json({ error: "Run 1 has no tournament results to measure cost from." });
+    const pairPerCall = (run1.cost.usd - classPerCall * (run1.cost.classCalls + roughCalls)) / pairCalls;
+    const failedClassIds = [...new Set(run1.failures.filter(f => f.stage === "class").map(f => parseInt(f.item)))]
+      .filter(id => run1.classResults[id] === undefined);
+    afv2State = {
+      version: 2,
+      model: ANCHOR_FINDER_MODEL,
+      promptVersion: SMI_PROMPT_VERSION,
+      rubricVersion: SMI_RUBRIC_VERSION,
+      anchorSet: anchorSetHash,
+      status: "running",
+      stage: "retry",
+      pauseReason: null,
+      startedAt: new Date().toISOString(),
+      updatedAt: null,
+      run1: { recordIds: run1.recordIds, titles: run1.titles, classResults: run1.classResults, roughResults: run1.roughResults },
+      run1FailedClassIds: failedClassIds,
+      retryClass: {},
+      retryRough: {},
+      lockPool: null,
+      lockVotes: {},
+      shortlist: null,
+      pairs: [],
+      pairResults: {},
+      selection: null,
+      failures: [],
+      cost: {
+        usd: 0,
+        calls: 0,
+        byStage: { retry: { calls: 0, usd: 0 }, lock: { calls: 0, usd: 0 }, tournament: { calls: 0, usd: 0 } },
+        priorPerCall: { retry: classPerCall, lock: classPerCall, tournament: pairPerCall },
+        projectedUsd: null
+      },
+      costOverride: false
+    };
+    afv2ImageCache.clear();
+    afv2Project();
+    afv2Save(true);
+    console.log(`Anchor finder v2 STARTED. Retrying ${failedClassIds.length} run-1 failures. Priors: class $${classPerCall.toFixed(4)}, pair $${pairPerCall.toFixed(4)}; projected $${afv2State.cost.projectedUsd.toFixed(0)}`);
+    afv2RunLoop();
+    res.json(afv2StatusSummary());
+  } catch (err) {
+    console.error("Anchor finder v2 start error:", err);
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.post("/api/anchor-finder-v2/pause", (req, res) => {
+  try {
+    const state = afv2Load();
+    if (state === null) return res.status(404).json({ error: "No v2 job exists." });
+    if (state.status !== "running") return res.status(409).json({ error: `Job is ${state.status}, not running.` });
+    afv2Pause("Paused from the Maintenance page.");
+    res.json(afv2StatusSummary());
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.post("/api/anchor-finder-v2/resume", (req, res) => {
+  try {
+    const state = afv2Load();
+    if (state === null) return res.status(404).json({ error: "No v2 job exists." });
+    if (state.status !== "paused") return res.status(409).json({ error: `Job is ${state.status}, not paused.` });
+    if (afv2LoopRunning) return res.status(409).json({ error: "The job is still finishing its current calls. Try again in a minute." });
+    if (req.body !== undefined && req.body.overrideCost === true) state.costOverride = true;
+    if (req.body !== undefined && req.body.retryFailed === true) state.failures = [];
+    state.status = "running";
+    state.pauseReason = null;
+    afv2Save(true);
+    console.log(`Anchor finder v2 RESUMED at stage ${state.stage}`);
+    afv2RunLoop();
+    res.json(afv2StatusSummary());
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.post("/api/anchor-finder-v2/reset", (req, res) => {
+  try {
+    const state = afv2Load();
+    if (state === null) return res.status(404).json({ error: "No v2 job exists." });
+    if (state.status === "running" || afv2LoopRunning) {
+      return res.status(409).json({ error: "Pause the job and wait for it to stop before resetting." });
+    }
+    const archivePath = path.join(ANCHOR_FINDER_DIR, `v2_state_${Date.now()}.json`);
+    fs.renameSync(AFV2_STATE_PATH, archivePath);
+    afv2State = null;
+    afv2ImageCache.clear();
+    res.json({ exists: false, archivedTo: archivePath });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.get("/api/anchor-finder-v2/results", (req, res) => {
+  try {
+    const state = afv2Load();
+    if (state === null) return res.status(404).json({ error: "No v2 job exists." });
+    if (state.selection === null) {
+      return res.status(409).json({ error: `No results yet: the job is at stage "${state.stage}".` });
+    }
+    res.json({ status: afv2StatusSummary(), classes: state.selection });
+  } catch (err) {
+    console.error("Anchor finder v2 results error:", err);
+    res.status(500).json({ error: err.message });
+  }
+});
+
 app.use(express.static("public"));
 
 // ====================
@@ -4799,6 +5588,11 @@ app.listen(PORT, async () => {
     anchorFinderOnStartup();
   } catch (err) {
     console.error("ANCHOR FINDER: could not read its saved job at startup:", err.message);
+  }
+  try {
+    afv2OnStartup();
+  } catch (err) {
+    console.error("ANCHOR FINDER v2: could not read its saved job at startup:", err.message);
   }
 });
 
@@ -4846,4 +5640,3 @@ async function initializeAnchors() {
   anchorSetHash = crypto.createHash("sha256").update(hashes.join("|")).digest("hex").slice(0, 12);
   console.log(`All 15 SMI anchors loaded. Anchor set fingerprint: ${anchorSetHash}`);
 }
-
