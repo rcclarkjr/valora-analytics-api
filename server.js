@@ -155,18 +155,69 @@ let anchorSetHash = null;
 
 // Change these whenever the prompt or rubric wording changes, so stored
 // scores can be traced to the exact method that produced them.
-const SMI_PROMPT_VERSION = "SMI-RC-PAIRWISE-2";
-const SMI_RUBRIC_VERSION = "RC-RUBRIC-1";
+const SMI_PROMPT_VERSION = "SMI-RC-PAIRWISE-3";
+const SMI_RUBRIC_VERSION = "RC-RUBRIC-2";
 const SMI_RUNS = 2;                 // independent scoring runs per painting; their average is kept
 
-// Judgment labels the AI may use, and their strength on a -2..+2 scale.
-// Positive = the painting is STRONGER than the anchor.
+// ====================
+// SMI ERROR CODES
+// ====================
+// Every SMI failure carries a code. Customers see only the short message and the
+// code; the server log keeps the full detail. Codes 330–339 are raised by the
+// customer page (Calc_SMI.html) itself.
+const SMI_ERROR_CODES = {
+  301: "The scoring system is still starting up.",
+  302: "No image was received.",
+  303: "The image type is not supported.",
+  304: "The artwork title is missing.",
+  305: "The image could not be processed.",
+  310: "The AI service is not configured.",
+  311: "The AI service could not be reached.",
+  312: "The AI gave an unusable answer while classifying the artwork.",
+  313: "The AI gave an unusable answer while scoring the artwork.",
+  399: "An unexpected server error occurred."
+};
+
+// Creates an Error carrying an SMI code. message = "SMI-<code>: <detail>" so
+// batch logs show the code too.
+function smiError(code, detail) {
+  if (SMI_ERROR_CODES[code] === undefined) {
+    throw new Error(`smiError: unknown SMI error code ${code} (detail: ${detail})`);
+  }
+  const err = new Error(`SMI-${code}: ${detail}`);
+  err.smiCode = code;
+  return err;
+}
+
+// Wraps one AI call so a failure is reported with the right code.
+// malformedCode = code to use when the AI answered but the answer was unusable.
+async function callAIForSMI(stage, messages, maxTokens, malformedCode) {
+  try {
+    return await callAI(messages, maxTokens, "", true, DEFAULT_TEMPERATURE);
+  } catch (err) {
+    const msg = typeof err.message === "string" ? err.message : String(err);
+    if (msg.startsWith("NO_MODEL_CONFIGURED")) {
+      throw smiError(310, `${stage}: ${msg}`);
+    }
+    if (msg.includes("returned invalid JSON") || msg.includes("returned no text content") || msg.includes("returned no message content")) {
+      throw smiError(malformedCode, `${stage}: ${msg}`);
+    }
+    const status = err.response !== undefined ? ` (HTTP ${err.response.status})` : "";
+    throw smiError(311, `${stage}: AI call failed${status} — ${msg}`);
+  }
+}
+
+// Judgment labels the AI may use, and the distance each one means on the SMI
+// scale from that anchor. Positive = the painting is STRONGER than the anchor.
+// Each anchor's "vote" = anchor level + this value (e.g. "more" than anchor 2 = 2.5).
 const SMI_JUDGMENT_STRENGTH = {
-  much_less: -2,
-  less: -1,
+  much_less: -1,
+  less: -0.5,
+  slightly_less: -0.25,
   about_same: 0,
-  more: 1,
-  much_more: 2
+  slightly_more: 0.25,
+  more: 0.5,
+  much_more: 1
 };
 
 const SMI_NO_ARTIST_RULES = `- Judge only what you can see in the images. The artist plays no part in this.
@@ -178,7 +229,9 @@ Look at the painting above. Its title is given only because it can help you inte
 
 Answer two yes/no questions:
 
-Q1 "photorealism": Is a large majority of the painting photorealism, or a clear attempt at photorealism, using real-world colors (for example green or autumn leaves, sky-colored skies)? Significant color substitution (such as a purple sky or red grass) means NO. Rendering flaws (such as slightly wrong proportions) do NOT change the answer if the painting is clearly attempting realism. Trompe l'oeil is always YES.
+Q1 "photorealism": Is EVERY element of the painting meant to look as it would in a photograph, in real-world colors (for example green or autumn leaves, sky-colored skies)?
+Answer NO if ANY part shows intentional stylization, even when other parts are highly detailed and realistic. Examples of intentional stylization: color substitution (a purple sky, red grass); deliberate lines, edges, panels or "windows" that cut through objects; layered or glazed planes that make a figure pass from one zone into another; deliberate blurring, fragmentation or abstraction of part of the scene; exaggerated or distorted forms.
+Answer YES when the whole painting is clearly attempting photographic realism, even if the attempt is weak. Unintentional shortcomings (slightly wrong proportions, soft or clumsy rendering, flat lighting) are poor execution, not stylization, so they do NOT change the answer. Trompe l'oeil is always YES.
 
 Q2 "recognizable": Can you definitely recognize objects from the real world in it (figures, animals, landscape, buildings, objects) WITHOUT needing the title? Answer NO if it is purely non-objective, or if it only hints at something real that different viewers might read differently.
 
@@ -217,20 +270,20 @@ In addition to the shared criteria, the strongest RC2 paintings have:
 - A consistent palette that builds the overall mood.
 Strong RC2 paintings also show much of the command of design and technique expected in realism. A very dark subject can still be top-level when it is masterfully executed and emotionally powerful.`,
 
-  3: `CLASS RC3: REALISM (a large majority photorealistic, or clearly attempting it, in real-world colors)
+  3: `CLASS RC3: PHOTOREALISM (every element meant to look as in a photograph, in real-world colors; no intentional stylization)
 In addition to the shared criteria, the strongest RC3 paintings have:
 - The photograph illusion: at a distance you think it is a photograph, then realize it is a painting.
 - Painterly up close, sharp from afar: brushstrokes and glazing visible up close that sharpen into realism as you step back.
 - Drama through light: for example single-source lighting that models shapes and controls the focus, or a dark wood under a rainy sky with a distant opening where sunlight lights a tree's golden leaves, so the place feels secret or sacred. Atmosphere, light, color and depth of field work together.
 - Full command of the elements and principles of design, plus advanced techniques.
 - Emotion carried by human or animal figures.
-Excellent realistic rendering alone is NOT enough to be the strongest: a technically perfect trompe l'oeil that neither grabs attention nor stirs emotion is strong but not top-level. Rendering flaws (a head slightly too large, an arm slightly too long) count against a painting.`
+Excellent realistic rendering alone is NOT enough to be the strongest: a technically perfect trompe l'oeil that neither grabs attention nor stirs emotion is strong but not top-level. Rendering flaws (a head slightly too large, an arm slightly too long) and any failure to achieve convincing photorealism count against a painting.`
 };
 
 function buildSMIPairwisePrompt(rc) {
   const classRubric = SMI_CLASS_RUBRICS[rc];
   if (classRubric === undefined) {
-    throw new Error(`buildSMIPairwisePrompt: no rubric for representational class ${rc}`);
+    throw smiError(399, `buildSMIPairwisePrompt: no rubric for representational class ${rc}`);
   }
   return `SMI COMPARISON
 
@@ -247,11 +300,13 @@ Rules:
 ${SMI_NO_ARTIST_RULES}
 - Each comparison is independent: compare the painting with that one anchor only.
 - Use exactly one of these judgments for each anchor:
-  "much_less"  = the painting is far weaker than the anchor
-  "less"       = the painting is somewhat weaker
-  "about_same" = about equal
-  "more"       = the painting is somewhat stronger
-  "much_more"  = the painting is far stronger
+  "much_less"     = the painting is far weaker than the anchor
+  "less"          = the painting is clearly weaker
+  "slightly_less" = the painting is a little weaker
+  "about_same"    = equal; use this only when you truly cannot tell which is stronger
+  "slightly_more" = the painting is a little stronger
+  "more"          = the painting is clearly stronger
+  "much_more"     = the painting is far stronger
 - Give a one-sentence reason for each judgment that refers to the rubric.
 - Do NOT give any numeric score, rating, or level anywhere in your answer.
 
@@ -260,7 +315,7 @@ Return ONLY valid JSON in exactly this shape, with all five anchors in order:
   "comparisons": [
     { "anchor": 1, "judgment": "much_more", "reason": "..." },
     { "anchor": 2, "judgment": "more", "reason": "..." },
-    { "anchor": 3, "judgment": "about_same", "reason": "..." },
+    { "anchor": 3, "judgment": "slightly_more", "reason": "..." },
     { "anchor": 4, "judgment": "less", "reason": "..." },
     { "anchor": 5, "judgment": "much_less", "reason": "..." }
   ],
@@ -272,10 +327,10 @@ Return ONLY valid JSON in exactly this shape, with all five anchors in order:
 function buildSMIVersionStamp() {
   const modelConfig = readModelConfig();
   if (!modelConfig || !modelConfig.activeModel) {
-    throw new Error("buildSMIVersionStamp: no active AI model is configured");
+    throw smiError(310, "buildSMIVersionStamp: no active AI model is configured");
   }
   if (anchorSetHash === null) {
-    throw new Error("buildSMIVersionStamp: anchorSetHash is missing — anchors were not initialized");
+    throw smiError(301, "buildSMIVersionStamp: anchorSetHash is missing — anchors were not initialized");
   }
   return {
     model: modelConfig.activeModel,
@@ -283,7 +338,7 @@ function buildSMIVersionStamp() {
     rubricVersion: SMI_RUBRIC_VERSION,
     anchorSet: anchorSetHash,
     runs: SMI_RUNS,
-    aggregation: "mean of non-contradicting runs"
+    aggregation: "per run: mean of the 3 nearest anchor votes (end rule at anchors 1 and 5), or median of all 5 votes if the run contradicts itself; then mean of runs"
   };
 }
 
@@ -292,7 +347,7 @@ function assertAnchorsReady(callerName) {
   for (let rc = 1; rc <= 3; rc++) {
     for (let level = 1; level <= 5; level++) {
       if (anchorImages[rc][level] === undefined) {
-        throw new Error(`${callerName}: SMI anchor rc${rc}_${level} image is missing — server not fully initialized`);
+        throw smiError(301, `${callerName}: SMI anchor rc${rc}_${level} image is missing — server not fully initialized`);
       }
     }
   }
@@ -302,29 +357,29 @@ function assertAnchorsReady(callerName) {
 // questions; this code turns the answers into the class.
 async function classifyRepresentationalClass(subjectBase64, title) {
   if (typeof subjectBase64 !== "string" || subjectBase64.length === 0) {
-    throw new Error("classifyRepresentationalClass: subjectBase64 is missing");
+    throw smiError(302, "classifyRepresentationalClass: subjectBase64 is missing");
   }
   if (typeof title !== "string" || title.trim().length === 0) {
-    throw new Error("classifyRepresentationalClass: title is missing");
+    throw smiError(304, "classifyRepresentationalClass: title is missing");
   }
 
   const content = [
     { type: "image_url", image_url: { url: `data:image/jpeg;base64,${subjectBase64}` } },
     { type: "text", text: `TITLE: ${title.trim()}\n\n${SMI_CLASSIFY_PROMPT}` }
   ];
-  const aiResponse = await callAI([{ role: "user", content }], 1000, "", true, DEFAULT_TEMPERATURE);
+  const aiResponse = await callAIForSMI("class step", [{ role: "user", content }], 1000, 312);
 
   if (aiResponse === null || typeof aiResponse !== "object") {
-    throw new Error("classifyRepresentationalClass: AI did not return a JSON object");
+    throw smiError(312, "classifyRepresentationalClass: AI did not return a JSON object");
   }
   if (typeof aiResponse.photorealism !== "boolean") {
-    throw new Error(`classifyRepresentationalClass: photorealism must be true or false, got ${aiResponse.photorealism}`);
+    throw smiError(312, `classifyRepresentationalClass: photorealism must be true or false, got ${aiResponse.photorealism}`);
   }
   if (typeof aiResponse.recognizable !== "boolean") {
-    throw new Error(`classifyRepresentationalClass: recognizable must be true or false, got ${aiResponse.recognizable}`);
+    throw smiError(312, `classifyRepresentationalClass: recognizable must be true or false, got ${aiResponse.recognizable}`);
   }
   if (typeof aiResponse.reason !== "string" || aiResponse.reason.trim().length === 0) {
-    throw new Error("classifyRepresentationalClass: AI response is missing the reason");
+    throw smiError(312, "classifyRepresentationalClass: AI response is missing the reason");
   }
 
   let rc;
@@ -338,13 +393,13 @@ async function classifyRepresentationalClass(subjectBase64, title) {
 // One scoring run: returns the validated comparisons + summary. Never returns a number.
 async function runSMIPairwiseComparison(subjectBase64, title, rc) {
   if (typeof subjectBase64 !== "string" || subjectBase64.length === 0) {
-    throw new Error("runSMIPairwiseComparison: subjectBase64 is missing");
+    throw smiError(302, "runSMIPairwiseComparison: subjectBase64 is missing");
   }
   if (typeof title !== "string" || title.trim().length === 0) {
-    throw new Error("runSMIPairwiseComparison: title is missing");
+    throw smiError(304, "runSMIPairwiseComparison: title is missing");
   }
   if (anchorImages[rc] === undefined) {
-    throw new Error(`runSMIPairwiseComparison: invalid representational class ${rc}`);
+    throw smiError(399, `runSMIPairwiseComparison: invalid representational class ${rc}`);
   }
   assertAnchorsReady("runSMIPairwiseComparison");
 
@@ -357,34 +412,34 @@ async function runSMIPairwiseComparison(subjectBase64, title, rc) {
   content.push({ type: "image_url", image_url: { url: `data:image/jpeg;base64,${subjectBase64}` } });
   content.push({ type: "text", text: buildSMIPairwisePrompt(rc) });
 
-  const aiResponse = await callAI([{ role: "user", content }], 2000, "", true, DEFAULT_TEMPERATURE);
+  const aiResponse = await callAIForSMI("scoring run", [{ role: "user", content }], 2000, 313);
 
   if (aiResponse === null || typeof aiResponse !== "object") {
-    throw new Error("runSMIPairwiseComparison: AI did not return a JSON object");
+    throw smiError(313, "runSMIPairwiseComparison: AI did not return a JSON object");
   }
   if (!Array.isArray(aiResponse.comparisons)) {
-    throw new Error("runSMIPairwiseComparison: AI response is missing the comparisons array");
+    throw smiError(313, "runSMIPairwiseComparison: AI response is missing the comparisons array");
   }
   if (aiResponse.comparisons.length !== 5) {
-    throw new Error(`runSMIPairwiseComparison: expected 5 comparisons, got ${aiResponse.comparisons.length}`);
+    throw smiError(313, `runSMIPairwiseComparison: expected 5 comparisons, got ${aiResponse.comparisons.length}`);
   }
   if (typeof aiResponse.summary !== "string" || aiResponse.summary.trim().length === 0) {
-    throw new Error("runSMIPairwiseComparison: AI response is missing the summary");
+    throw smiError(313, "runSMIPairwiseComparison: AI response is missing the summary");
   }
 
   const comparisons = aiResponse.comparisons.map((c, idx) => {
     const expectedAnchor = idx + 1;
     if (c === null || typeof c !== "object") {
-      throw new Error(`runSMIPairwiseComparison: comparison ${expectedAnchor} is not an object`);
+      throw smiError(313, `runSMIPairwiseComparison: comparison ${expectedAnchor} is not an object`);
     }
     if (c.anchor !== expectedAnchor) {
-      throw new Error(`runSMIPairwiseComparison: comparison ${expectedAnchor} has anchor ${c.anchor}; anchors must be 1–5 in order`);
+      throw smiError(313, `runSMIPairwiseComparison: comparison ${expectedAnchor} has anchor ${c.anchor}; anchors must be 1–5 in order`);
     }
     if (!Object.prototype.hasOwnProperty.call(SMI_JUDGMENT_STRENGTH, c.judgment)) {
-      throw new Error(`runSMIPairwiseComparison: comparison ${expectedAnchor} has invalid judgment "${c.judgment}"`);
+      throw smiError(313, `runSMIPairwiseComparison: comparison ${expectedAnchor} has invalid judgment "${c.judgment}"`);
     }
     if (typeof c.reason !== "string" || c.reason.trim().length === 0) {
-      throw new Error(`runSMIPairwiseComparison: comparison ${expectedAnchor} is missing its reason`);
+      throw smiError(313, `runSMIPairwiseComparison: comparison ${expectedAnchor} is missing its reason`);
     }
     return {
       anchor: expectedAnchor,
@@ -399,56 +454,69 @@ async function runSMIPairwiseComparison(subjectBase64, title, rc) {
 
 // Pure code, no AI: turns five judgments into a position on the 1–5 scale.
 // Returns { raw, contradiction } where contradiction is a text description or null.
+// A contradicting run is never dropped: it is scored as the median of its 5 votes.
 function placeSMIFromComparisons(comparisons) {
   if (!Array.isArray(comparisons) || comparisons.length !== 5) {
-    throw new Error("placeSMIFromComparisons: exactly 5 comparisons are required");
+    throw smiError(399, "placeSMIFromComparisons: exactly 5 comparisons are required");
   }
   const s = comparisons.map(c => {
     if (typeof c.strength !== "number") {
-      throw new Error(`placeSMIFromComparisons: comparison for anchor ${c.anchor} is missing strength`);
+      throw smiError(399, `placeSMIFromComparisons: comparison for anchor ${c.anchor} is missing strength`);
     }
     return c.strength;
   });
 
+  // Each anchor votes for a score: its level plus the judgment's distance.
+  const votes = s.map((v, idx) => (idx + 1) + v);
+
   // Anchors rise in strength 1→5, so the painting's advantage must never grow
-  // as the anchor gets stronger. If it does, the AI contradicted itself.
+  // as the anchor gets stronger. If it does, the AI contradicted itself. Such a
+  // run is still scored, as the median of its five votes, and the contradiction
+  // is reported so it can be logged and saved with the record.
+  const contradictions = [];
   for (let k = 0; k < 4; k++) {
     if (s[k + 1] > s[k]) {
-      return {
-        raw: null,
-        contradiction: `vs anchor ${k + 1} "${comparisons[k].judgment}" but vs anchor ${k + 2} "${comparisons[k + 1].judgment}"`
-      };
+      contradictions.push(`vs anchor ${k + 1} "${comparisons[k].judgment}" but vs anchor ${k + 2} "${comparisons[k + 1].judgment}"`);
     }
   }
-
-  // "About the same" as one or more anchors: sit on them (average if two adjacent).
-  const sameAnchors = [];
-  s.forEach((v, idx) => { if (v === 0) sameAnchors.push(idx + 1); });
-  if (sameAnchors.length > 0) {
-    const sum = sameAnchors.reduce((a, b) => a + b, 0);
-    return { raw: sum / sameAnchors.length, contradiction: null };
+  if (contradictions.length > 0) {
+    const sortedVotes = [...votes].sort((x, y) => x - y);
+    return { raw: sortedVotes[2], contradiction: contradictions.join("; "), votes };
   }
 
-  // Above every anchor, or below every anchor.
-  if (s[4] > 0) return { raw: 5, contradiction: null };
-  if (s[0] < 0) return { raw: 1, contradiction: null };
+  // End rule: on or beyond anchor 1 or anchor 5, use that anchor's own value,
+  // so real 1s and 5s stay possible.
+  if (s[4] >= 0) return { raw: 5, contradiction: null };
+  if (s[0] <= 0) return { raw: 1, contradiction: null };
 
-  // Between anchor L (painting beats it) and anchor L+1 (painting loses to it).
-  let L = null;
-  for (let k = 0; k < 5; k++) {
-    if (s[k] > 0) L = k + 1;
+  // First guess comes from the anchors right around the painting, whose votes are
+  // the most reliable: the anchor(s) it is "about the same" as, or else the two
+  // anchors it falls between. The guess picks which three anchors are nearest.
+  const sameLevels = [];
+  s.forEach((v, idx) => { if (v === 0) sameLevels.push(idx + 1); });
+  let firstGuess;
+  if (sameLevels.length > 0) {
+    firstGuess = sameLevels.reduce((acc, level) => acc + level, 0) / sameLevels.length;
+  } else {
+    let lower = null;
+    for (let k = 0; k < 5; k++) {
+      if (s[k] > 0) lower = k + 1;
+    }
+    if (lower === null || lower === 5) {
+      throw smiError(399, "placeSMIFromComparisons: could not find the two anchors around the painting");
+    }
+    firstGuess = (votes[lower - 1] + votes[lower]) / 2;
   }
-  if (L === null || L === 5) {
-    throw new Error("placeSMIFromComparisons: could not find bracketing anchors");
-  }
-  const above = s[L - 1];      // how strongly it beats the lower anchor (1 or 2)
-  const below = -s[L];         // how strongly it loses to the upper anchor (1 or 2)
-  return { raw: L + above / (above + below), contradiction: null };
+  const center = Math.min(4, Math.max(2, Math.round(firstGuess)));
+  const nearest = [center - 1, center, center + 1];
+
+  const sum = nearest.reduce((acc, level) => acc + votes[level - 1], 0);
+  return { raw: sum / 3, contradiction: null, nearestAnchors: nearest, votes };
 }
 
 function roundSMIToQuarter(value) {
   if (typeof value !== "number" || isNaN(value)) {
-    throw new Error(`roundSMIToQuarter: value must be a number, got ${value}`);
+    throw smiError(399, `roundSMIToQuarter: value must be a number, got ${value}`);
   }
   const rounded = Math.round(value * 4) / 4;
   return Math.min(5, Math.max(1, rounded));
@@ -457,13 +525,13 @@ function roundSMIToQuarter(value) {
 // Full SMI: classify once, then SMI_RUNS independent scoring runs against that
 // class's anchors; unrounded scores averaged, then rounded to 0.25.
 // Differences between runs are logged, not flagged. A run that contradicts itself is
-// dropped and logged; throws (no score) only if every run contradicts itself.
+// scored as the median of its votes, logged, and marked in the result; it never fails.
 async function computeSMI(subjectBase64, title, label) {
   if (typeof label !== "string" || label.length === 0) {
-    throw new Error("computeSMI: label is missing");
+    throw smiError(399, "computeSMI: label is missing");
   }
   if (typeof title !== "string" || title.trim().length === 0) {
-    throw new Error(`computeSMI (${label}): title is missing`);
+    throw smiError(304, `computeSMI (${label}): title is missing`);
   }
   assertAnchorsReady("computeSMI");
   const version = buildSMIVersionStamp();
@@ -481,21 +549,22 @@ async function computeSMI(subjectBase64, title, label) {
   const placed = runs.map((run, idx) => {
     const p = placeSMIFromComparisons(run.comparisons);
     const judgments = run.comparisons.map(c => c.judgment).join(", ");
-    console.log(`SMI ${label} run ${idx + 1}: [${judgments}] → ${p.raw === null ? "CONTRADICTION" : p.raw.toFixed(3)}`);
+    const note = p.contradiction === null ? "" : ` (CONTRADICTION, scored as median of votes: ${p.contradiction})`;
+    console.log(`SMI ${label} run ${idx + 1}: [${judgments}] → ${p.raw.toFixed(3)}${note}`);
     return { ...run, raw: p.raw, contradiction: p.contradiction };
   });
 
-  // A run whose own comparisons contradict each other has no place on the scale.
-  // Score from the runs that do; give no score only if every run contradicts itself.
-  const usable = placed.filter(p => p.contradiction === null);
-  placed.filter(p => p.contradiction !== null).forEach(p => {
-    console.warn(`SMI ${label}: one run dropped for contradicting itself — ${p.contradiction}`);
+  // Contradicting runs are kept (scored as the median of their votes) and marked.
+  const contradictionDetails = [];
+  placed.forEach((p, idx) => {
+    if (p.contradiction !== null) contradictionDetails.push(`run ${idx + 1}: ${p.contradiction}`);
   });
-  if (usable.length === 0) {
-    throw new Error(`SMI_FLAGGED (${label}): every AI run contradicted itself — ${placed.map(p => p.contradiction).join("; ")}`);
+  const contradiction = contradictionDetails.length > 0;
+  if (contradiction) {
+    console.warn(`SMI ${label}: CONTRADICTION in ${contradictionDetails.length} of ${placed.length} runs — ${contradictionDetails.join(" | ")}`);
   }
 
-  const raws = usable.map(p => p.raw);
+  const raws = placed.map(p => p.raw);
   const average = raws.reduce((a, b) => a + b, 0) / raws.length;
   const smi = roundSMIToQuarter(average);
   const spread = Math.max(...raws) - Math.min(...raws);
@@ -506,10 +575,11 @@ async function computeSMI(subjectBase64, title, label) {
     smi,
     rc,
     rcReason: classification.reason,
-    justification: usable[0].summary,
-    comparisons: usable.map(p => p.comparisons),
+    justification: placed[0].summary,
+    comparisons: placed.map(p => p.comparisons),
     runRawScores: raws,
-    runsUsed: usable.length,
+    contradiction,
+    contradictionDetail: contradiction ? contradictionDetails.join(" | ") : null,
     version
   };
 }
@@ -1659,8 +1729,24 @@ Write exactly 1-2 sentences about ${artistName}'s current career level using neu
 });
 
 // ====================================================================================
-// ENDPOINT: SKILL MASTERY INDEX (SMI) - BUYER APPEAL (pairwise vs. anchors)
+// ENDPOINT: SKILL MASTERY INDEX (SMI) - REPRESENTATIONAL CLASS + PAIRWISE ANCHORS
 // ====================================================================================
+
+// Sends a coded SMI error to the customer and logs the full detail.
+function sendSMIError(res, httpStatus, code, detail) {
+  const shortText = SMI_ERROR_CODES[code];
+  if (shortText === undefined) {
+    throw new Error(`sendSMIError: unknown SMI error code ${code} (detail: ${detail})`);
+  }
+  console.error(`/analyze-smi SMI-${code}: ${detail}`);
+  return res.status(httpStatus).json({
+    error: {
+      code,
+      message: `${shortText} Please email support@theartisansascent.com and refer to Error Code ${code}.`
+    }
+  });
+}
+
 app.post("/analyze-smi", async (req, res) => {
   try {
     console.log("Received SMI analysis request");
@@ -1669,34 +1755,25 @@ app.post("/analyze-smi", async (req, res) => {
     try {
       assertAnchorsReady("/analyze-smi");
     } catch (err) {
-      console.error(err.message);
-      return res.status(503).json({ error: { message: "Server is still initializing. Please try again in a moment." } });
+      return sendSMIError(res, 503, 301, err.message);
     }
 
     const { image, imageType, artTitle, artistName } = req.body;
 
     if (!image) {
-      console.log("Missing image in request");
-      return res.status(400).json({ error: { message: "Image is required" } });
+      return sendSMIError(res, 400, 302, "request has no image");
     }
 
     const validImageTypes = ["image/jpeg", "image/jpg", "image/png"];
     if (!imageType) {
-      console.log("Missing imageType in request");
-      return res.status(400).json({
-        error: { message: "Image type is required. Please contact support@theartisansascent.com if this problem persists." }
-      });
+      return sendSMIError(res, 400, 303, "request has no imageType");
     }
     if (!validImageTypes.includes(imageType.toLowerCase())) {
-      console.log(`Invalid imageType in request: ${imageType}`);
-      return res.status(400).json({
-        error: { message: `Unsupported image type: ${imageType}. Please upload a JPEG or PNG file.` }
-      });
+      return sendSMIError(res, 400, 303, `unsupported imageType: ${imageType}`);
     }
 
     if (typeof artTitle !== "string" || artTitle.trim().length === 0) {
-      console.log("Missing artTitle in request");
-      return res.status(400).json({ error: { message: "Artwork title is required." } });
+      return sendSMIError(res, 400, 304, "request has no artTitle");
     }
 
     console.log(`Processing SMI for: "${artTitle}" by ${artistName}`);
@@ -1719,24 +1796,18 @@ app.post("/analyze-smi", async (req, res) => {
         processedImageBase64 = resized.toString("base64");
       }
     } catch (sharpError) {
-      console.error("analyze-smi sharp preprocessing failed:", sharpError.message);
-      return res.status(500).json({
-        error: { message: "We were unable to process your image. Please try a different image or contact support@theartisansascent.com." }
-      });
+      return sendSMIError(res, 500, 305, `sharp preprocessing failed: ${sharpError.message}`);
     }
 
     let result;
     try {
       result = await computeSMI(processedImageBase64, artTitle, `"${artTitle}" by ${artistName}`);
     } catch (err) {
-      if (err.message.startsWith("SMI_FLAGGED")) {
-        console.error("SMI flagged as inconsistent:", err.message);
-        return res.status(422).json({
-          error: { message: "We could not score this painting consistently, so no SMI was given. Please contact support@theartisansascent.com and we will review it." }
-        });
+      if (err.smiCode !== undefined) {
+        const httpStatus = err.smiCode === 301 ? 503 : 500;
+        return sendSMIError(res, httpStatus, err.smiCode, err.message);
       }
-      console.error("SMI evaluation failed:", err.message);
-      return res.status(500).json({ error: { message: "SMI evaluation failed: " + err.message } });
+      return sendSMIError(res, 500, 399, `uncoded error in computeSMI: ${err.stack}`);
     }
 
     console.log(`SMI result: ${result.smi}`, JSON.stringify(result.version));
@@ -1744,13 +1815,14 @@ app.post("/analyze-smi", async (req, res) => {
       smi: result.smi,
       justification: result.justification,
       rc: result.rc,
+      smi_contradiction: result.contradiction,
+      smi_contradiction_detail: result.contradictionDetail,
       smi_version: result.version,
       comparisons: result.comparisons
     });
 
   } catch (error) {
-    console.error("Unexpected error in SMI analysis:", error);
-    res.status(500).json({ error: { message: "Internal server error during analysis" } });
+    return sendSMIError(res, 500, 399, `unexpected error in /analyze-smi: ${error.stack}`);
   }
 });
 
@@ -3577,6 +3649,8 @@ app.post('/api/batch/process-record', async (req, res) => {
       const smiResult = await computeSMI(processedImageBase64, record.title, `record ${id}`);
       result.smi = smiResult.smi;
       result.smi_rc = smiResult.rc;
+      result.smi_contradiction = smiResult.contradiction;
+      result.smi_contradiction_detail = smiResult.contradictionDetail;
       result.smi_version = smiResult.version;
       console.log(`Record ${id}: RC${result.smi_rc} SMI=${result.smi}`);
     }
