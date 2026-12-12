@@ -155,7 +155,7 @@ let anchorSetHash = null;
 
 // Change these whenever the prompt or rubric wording changes, so stored
 // scores can be traced to the exact method that produced them.
-const SMI_PROMPT_VERSION = "SMI-RC-ONE-ANCHOR-7";
+const SMI_PROMPT_VERSION = "SMI-RC-ONE-ANCHOR-8";
 const SMI_RUBRIC_VERSION = "RC-RUBRIC-3";
 const SMI_RUNS = 2;                 // independent scoring runs per painting; their average is kept
 
@@ -347,7 +347,7 @@ function buildSMIVersionStamp(model) {
     runs: SMI_RUNS,
     classification: "2 class calls; if they disagree, a 3rd call and the median class",
     comparison: "one AI call per anchor (painting + one unlabelled reference), all in parallel",
-    aggregation: "per run: end rule at anchors 1 and 5; no about_same = mean of the 2 bracketing anchor votes; one about_same at anchor k = mean of votes k-1,k,k+1; two+ about_same = median of those votes; contradiction = median of all 5 votes; then mean of runs"
+    aggregation: "per run, inversions allowed and only marked: if <= anchor 1 and >= anchor 5 = mean of all 5 votes; else end rule at anchors 1 and 5; two+ about_same = median of those votes; one about_same at anchor k = mean of votes k-1,k,k+1; no about_same = mean of votes of highest anchor beaten and the next one up; then mean of runs"
   };
 }
 
@@ -491,8 +491,16 @@ async function runSMIPairwiseComparison(subjectBase64, title, rc, model) {
 }
 
 // Pure code, no AI: turns five judgments into a position on the 1–5 scale.
-// Returns { raw, contradiction } where contradiction is a text description or null.
-// A contradicting run is never dropped: it is scored as the median of its 5 votes.
+// Returns { raw, contradiction, votes, method }. contradiction is a text list of
+// inversions (or null); it is only reported, it never changes the score.
+// Inversions are allowed. The normal rules always apply, defined so they work
+// with inversions:
+//   1. Conflict: painting judged <= anchor 1 AND >= anchor 5 -> mean of all 5 votes.
+//   2. End rule: >= anchor 5 -> 5; <= anchor 1 -> 1.
+//   3. Two or more about_same (anywhere) -> median of those anchors' votes.
+//   4. One about_same at anchor k -> mean of votes k-1, k, k+1.
+//   5. No about_same -> mean of votes of the highest anchor the painting beats
+//      and the next anchor up.
 function placeSMIFromComparisons(comparisons) {
   if (!Array.isArray(comparisons) || comparisons.length !== 5) {
     throw smiError(399, "placeSMIFromComparisons: exactly 5 comparisons are required");
@@ -507,52 +515,52 @@ function placeSMIFromComparisons(comparisons) {
   // Each anchor votes for a score: its level plus the judgment's distance.
   const votes = s.map((v, idx) => (idx + 1) + v);
 
-  // Anchors rise in strength 1→5, so the painting's advantage must never grow
-  // as the anchor gets stronger. If it does, the AI contradicted itself. Such a
-  // run is still scored, as the median of its five votes, and the contradiction
-  // is reported so it can be logged and saved with the record.
-  const contradictions = [];
+  // Inversions (the painting's advantage grows as the anchor gets stronger) are
+  // listed for the log and the record only. They do not change the score.
+  const inversions = [];
   for (let k = 0; k < 4; k++) {
     if (s[k + 1] > s[k]) {
-      contradictions.push(`vs anchor ${k + 1} "${comparisons[k].judgment}" but vs anchor ${k + 2} "${comparisons[k + 1].judgment}"`);
+      inversions.push(`vs anchor ${k + 1} "${comparisons[k].judgment}" but vs anchor ${k + 2} "${comparisons[k + 1].judgment}"`);
     }
   }
-  if (contradictions.length > 0) {
-    const sortedVotes = [...votes].sort((x, y) => x - y);
-    return { raw: sortedVotes[2], contradiction: contradictions.join("; "), votes };
+  const contradiction = inversions.length > 0 ? inversions.join("; ") : null;
+
+  // 1. Conflict: both end rules apply at once, so the ends cancel.
+  if (s[0] <= 0 && s[4] >= 0) {
+    const raw = votes.reduce((a, b) => a + b, 0) / 5;
+    return { raw, contradiction, votes, method: "end conflict: mean of all 5 votes" };
   }
 
-  // End rule: on or beyond anchor 1 or anchor 5, use that anchor's own value,
+  // 2. End rule: on or beyond anchor 1 or anchor 5, use that anchor's own value,
   // so real 1s and 5s stay possible.
-  if (s[4] >= 0) return { raw: 5, contradiction: null };
-  if (s[0] <= 0) return { raw: 1, contradiction: null };
+  if (s[4] >= 0) return { raw: 5, contradiction, votes, method: "end rule (>= anchor 5)" };
+  if (s[0] <= 0) return { raw: 1, contradiction, votes, method: "end rule (<= anchor 1)" };
 
-  // "About the same" anchors (vote = the anchor's own level).
+  // From here s[0] > 0 and s[4] < 0, so any about_same is at anchor 2, 3 or 4.
   const sameLevels = [];
   s.forEach((v, idx) => { if (v === 0) sameLevels.push(idx + 1); });
 
-  // Two or more "about the same": median of those anchors' votes
+  // 3. Two or more "about the same": median of those anchors' votes
   // (with two, the median is their average).
   if (sameLevels.length >= 2) {
     const sameVotes = sameLevels.map(level => votes[level - 1]).sort((x, y) => x - y);
     const mid = Math.floor(sameVotes.length / 2);
     const median = sameVotes.length % 2 === 1 ? sameVotes[mid] : (sameVotes[mid - 1] + sameVotes[mid]) / 2;
-    return { raw: median, contradiction: null, votes, method: "median of about_same anchors" };
+    return { raw: median, contradiction, votes, method: "median of about_same anchors" };
   }
 
-  // Exactly one "about the same" at anchor k (only 2, 3 or 4 can reach here,
-  // because the end rule already handled 1 and 5): mean of votes k-1, k, k+1.
+  // 4. Exactly one "about the same" at anchor k: mean of votes k-1, k, k+1.
   if (sameLevels.length === 1) {
     const k = sameLevels[0];
     if (k < 2 || k > 4) {
       throw smiError(399, `placeSMIFromComparisons: single about_same at anchor ${k} should have been handled by the end rule`);
     }
     const raw = (votes[k - 2] + votes[k - 1] + votes[k]) / 3;
-    return { raw, contradiction: null, votes, method: `mean of anchors ${k - 1},${k},${k + 1}` };
+    return { raw, contradiction, votes, method: `mean of anchors ${k - 1},${k},${k + 1}` };
   }
 
-  // No "about the same": mean of the two anchors the painting falls between
-  // (the last anchor it beats and the next one up).
+  // 5. No "about the same": the highest anchor the painting beats and the next
+  // one up. s[0] > 0 guarantees one is beaten; s[4] < 0 guarantees it is below 5.
   let lower = null;
   for (let k = 0; k < 5; k++) {
     if (s[k] > 0) lower = k + 1;
@@ -561,7 +569,7 @@ function placeSMIFromComparisons(comparisons) {
     throw smiError(399, "placeSMIFromComparisons: could not find the two anchors around the painting");
   }
   const raw = (votes[lower - 1] + votes[lower]) / 2;
-  return { raw, contradiction: null, votes, method: `mean of anchors ${lower},${lower + 1}` };
+  return { raw, contradiction, votes, method: `mean of anchors ${lower},${lower + 1}` };
 }
 
 function roundSMIToQuarter(value) {
@@ -574,8 +582,8 @@ function roundSMIToQuarter(value) {
 
 // Full SMI: classify once, then SMI_RUNS independent scoring runs against that
 // class's anchors; unrounded scores averaged, then rounded to 0.25.
-// Differences between runs are logged, not flagged. A run that contradicts itself is
-// scored as the median of its votes, logged, and marked in the result; it never fails.
+// Differences between runs are logged, not flagged. A run with inversions is scored
+// by the normal rules; the inversions are logged and marked in the result.
 async function computeSMI(subjectBase64, title, label, model) {
   if (typeof label !== "string" || label.length === 0) {
     throw smiError(399, "computeSMI: label is missing");
@@ -600,13 +608,13 @@ async function computeSMI(subjectBase64, title, label, model) {
     const p = placeSMIFromComparisons(run.comparisons);
     const judgments = run.comparisons.map(c => c.judgment).join(", ");
     const note = p.contradiction === null
-      ? (p.method === undefined ? " (end rule)" : ` (${p.method})`)
-      : ` (CONTRADICTION, scored as median of votes: ${p.contradiction})`;
+      ? ` (${p.method})`
+      : ` (${p.method}; CONTRADICTION marked, normal scoring kept: ${p.contradiction})`;
     console.log(`SMI ${label} run ${idx + 1}: [${judgments}] → ${p.raw.toFixed(3)}${note}`);
     return { ...run, raw: p.raw, contradiction: p.contradiction };
   });
 
-  // Contradicting runs are kept (scored as the median of their votes) and marked.
+  // Runs with inversions are scored normally; the inversions are only marked.
   const contradictionDetails = [];
   placed.forEach((p, idx) => {
     if (p.contradiction !== null) contradictionDetails.push(`run ${idx + 1}: ${p.contradiction}`);
@@ -4078,6 +4086,701 @@ function normalizeNameTitle(artistName, title) {
 
 
 // Serve static files from the "public" folder
+// ====================
+// SMI ANCHOR FINDER (maintenance tool)
+// ====================
+// Searches the database for better SMI anchors. Runs on the server in the
+// background, saves its progress to disk after every few calls, and can be
+// paused and resumed (also across server restarts).
+//   Stage 1 "class":      one class question per database image.
+//   Stage 2 "rough":      one 1–5 rating per image on its class rubric (sorting only).
+//   Stage 3 shortlist:    per class, the 8 images nearest each level + the 5 current anchors.
+//   Stage 4 "tournament": every shortlisted pair in a class compared once
+//                         (left/right picked at random).
+//   Results:              ranking + consistency per image, 5 suggested anchors per class.
+// Engine: Sonnet 5.5 only. Uses its own API call so it can read token usage;
+// the shared callClaude used by every TAA app is not changed.
+
+const ANCHOR_FINDER_DIR = "/mnt/data/anchor_finder";
+const ANCHOR_FINDER_STATE_PATH = path.join(ANCHOR_FINDER_DIR, "state.json");
+const ANCHOR_FINDER_MODEL = "claude-sonnet-5-5";
+const ANCHOR_FINDER_USD_PER_INPUT_TOKEN = 2 / 1000000;   // Sonnet 5.5: $2 per million input tokens
+const ANCHOR_FINDER_USD_PER_OUTPUT_TOKEN = 10 / 1000000; // Sonnet 5.5: $10 per million output tokens
+const ANCHOR_FINDER_ESTIMATE_USD = 150;                  // estimate given to Robert
+const ANCHOR_FINDER_STOP_USD = ANCHOR_FINDER_ESTIMATE_USD * 1.4; // Robert: stop only past +40%
+const ANCHOR_FINDER_COST_CHECK_AFTER = 20;               // class calls before the projection check
+const ANCHOR_FINDER_PAIR_COST_RATIO = 1.4;               // a pair call carries two images
+const ANCHOR_FINDER_CONCURRENCY = 10;
+const ANCHOR_FINDER_PER_LEVEL = 8;
+const ANCHOR_FINDER_MAX_CONSECUTIVE_FAILURES = 10;
+const ANCHOR_FINDER_RETRY_WAITS_MS = [20000, 40000, 80000];
+const ANCHOR_FINDER_SUGGEST_MIN_CONSISTENCY = 0.8;
+
+let anchorFinderState = null;        // in memory while the server runs; mirrored to disk
+let anchorFinderLoopRunning = false;
+let anchorFinderLastSave = 0;
+const anchorFinderImageCache = new Map(); // item key -> base64 (shortlist images only)
+
+function anchorFinderSave(force) {
+  if (anchorFinderState === null) {
+    throw new Error("anchorFinderSave: no anchor finder state to save");
+  }
+  const now = Date.now();
+  if (force !== true && now - anchorFinderLastSave < 10000) return;
+  anchorFinderState.updatedAt = new Date().toISOString();
+  fs.mkdirSync(ANCHOR_FINDER_DIR, { recursive: true });
+  const tmp = `${ANCHOR_FINDER_STATE_PATH}.tmp`;
+  fs.writeFileSync(tmp, JSON.stringify(anchorFinderState));
+  fs.renameSync(tmp, ANCHOR_FINDER_STATE_PATH);
+  anchorFinderLastSave = now;
+}
+
+function anchorFinderLoad() {
+  if (anchorFinderState !== null) return anchorFinderState;
+  if (!fs.existsSync(ANCHOR_FINDER_STATE_PATH)) return null;
+  anchorFinderState = JSON.parse(fs.readFileSync(ANCHOR_FINDER_STATE_PATH, "utf8"));
+  return anchorFinderState;
+}
+
+// Called once at server start: a job that was running when the server stopped
+// is marked paused, so it only continues when Robert presses Resume.
+function anchorFinderOnStartup() {
+  const state = anchorFinderLoad();
+  if (state !== null && state.status === "running") {
+    state.status = "paused";
+    state.pauseReason = "The server restarted while the job was running. Press Resume to continue.";
+    anchorFinderSave(true);
+    console.log("Anchor finder: job was running at shutdown; marked paused");
+  }
+}
+
+function anchorFinderPause(reason) {
+  anchorFinderState.status = "paused";
+  anchorFinderState.pauseReason = reason;
+  console.warn(`Anchor finder PAUSED: ${reason}`);
+  anchorFinderSave(true);
+}
+
+function anchorFinderSleep(ms) {
+  return new Promise(resolve => setTimeout(resolve, ms));
+}
+
+// One Sonnet call with images. Returns { json, usage }. Same request shape as
+// callClaude (no temperature; max_tokens + 16000 for thinking).
+async function anchorFinderCallAI(content, maxTokens, stage) {
+  if (!ANTHROPIC_API_KEY) {
+    throw new Error("anchorFinderCallAI: Anthropic API key not found");
+  }
+  const claudeContent = content.map(item => {
+    if (item.type !== "image_url") return item;
+    const match = item.image_url.url.match(/^data:image\/(jpeg|png|gif|webp);base64,(.+)$/);
+    if (!match) {
+      throw new Error(`anchorFinderCallAI (${stage}): image is not a base64 data URL`);
+    }
+    return { type: "image", source: { type: "base64", media_type: `image/${match[1]}`, data: match[2] } };
+  });
+  const requestBody = {
+    model: ANCHOR_FINDER_MODEL,
+    messages: [{ role: "user", content: claudeContent }],
+    max_tokens: maxTokens + 16000
+  };
+
+  for (let attempt = 0; ; attempt++) {
+    let response;
+    try {
+      response = await axios.post("https://api.anthropic.com/v1/messages", requestBody, {
+        headers: {
+          "Content-Type": "application/json",
+          "x-api-key": ANTHROPIC_API_KEY,
+          "anthropic-version": "2023-06-01"
+        }
+      });
+    } catch (err) {
+      const status = err.response !== undefined ? err.response.status : null;
+      const retryable = status === 429 || status === 500 || status === 502 || status === 503 || status === 529;
+      if (retryable && attempt < ANCHOR_FINDER_RETRY_WAITS_MS.length) {
+        const wait = ANCHOR_FINDER_RETRY_WAITS_MS[attempt];
+        console.warn(`Anchor finder ${stage}: HTTP ${status}, retry ${attempt + 1} in ${wait / 1000}s`);
+        await anchorFinderSleep(wait);
+        continue;
+      }
+      const detail = err.response !== undefined ? JSON.stringify(err.response.data) : err.message;
+      throw new Error(`anchorFinderCallAI (${stage}): AI call failed${status !== null ? ` (HTTP ${status})` : ""} — ${detail}`);
+    }
+
+    const usage = response.data.usage;
+    if (usage === undefined || typeof usage.input_tokens !== "number" || typeof usage.output_tokens !== "number") {
+      throw new Error(`anchorFinderCallAI (${stage}): response has no token usage`);
+    }
+    // Count the cost before checking the answer: a bad answer is still billed.
+    anchorFinderAddCost(usage, stage);
+
+    const textBlock = response.data.content.find(block => block.type === "text");
+    if (textBlock === undefined || textBlock.text === "") {
+      throw new Error(`anchorFinderCallAI (${stage}): no text in reply (stop_reason: ${response.data.stop_reason})`);
+    }
+    let cleaned = textBlock.text.trim();
+    if (cleaned.startsWith("```json")) {
+      cleaned = cleaned.replace(/^```json\s*/, "").replace(/\s*```\s*$/, "");
+    } else if (cleaned.startsWith("```")) {
+      cleaned = cleaned.replace(/^```\s*/, "").replace(/\s*```\s*$/, "");
+    }
+    let json;
+    try {
+      json = JSON.parse(cleaned.trim());
+    } catch (parseError) {
+      throw new Error(`anchorFinderCallAI (${stage}): reply is not valid JSON: ${textBlock.text}`);
+    }
+    if (json === null || typeof json !== "object") {
+      throw new Error(`anchorFinderCallAI (${stage}): reply is not a JSON object`);
+    }
+    return { json, usage };
+  }
+}
+
+function anchorFinderAddCost(usage, stage) {
+  const usd = usage.input_tokens * ANCHOR_FINDER_USD_PER_INPUT_TOKEN + usage.output_tokens * ANCHOR_FINDER_USD_PER_OUTPUT_TOKEN;
+  const cost = anchorFinderState.cost;
+  cost.inputTokens += usage.input_tokens;
+  cost.outputTokens += usage.output_tokens;
+  cost.usd += usd;
+  cost.calls += 1;
+  if (stage === "class") {
+    cost.classCalls += 1;
+    cost.classUsd += usd;
+  }
+}
+
+// Cost guard (Robert: stop only if cost runs more than 40% over the estimate).
+// 1) After the first 20 class calls, project the full job; pause if the projection
+//    passes the stop line. 2) Pause whenever actual spend passes the stop line.
+// Either pause can be overridden from the Maintenance page.
+function anchorFinderCheckCost() {
+  const state = anchorFinderState;
+  const cost = state.cost;
+  if (state.costOverride === true) return;
+  if (state.costCheckDone !== true && cost.classCalls >= ANCHOR_FINDER_COST_CHECK_AFTER) {
+    state.costCheckDone = true;
+    const perCall = cost.classUsd / cost.classCalls;
+    const n = state.recordIds.length;
+    const shortlistPerClass = 5 * ANCHOR_FINDER_PER_LEVEL + 5;
+    const pairs = 3 * (shortlistPerClass * (shortlistPerClass - 1)) / 2;
+    const projected = perCall * n * 2 + perCall * ANCHOR_FINDER_PAIR_COST_RATIO * pairs;
+    state.cost.projectedUsd = projected;
+    console.log(`Anchor finder cost check: $${perCall.toFixed(4)} per class call, projected total $${projected.toFixed(0)}`);
+    if (projected > ANCHOR_FINDER_STOP_USD) {
+      anchorFinderPause(`Cost check: the first ${cost.classCalls} calls cost $${perCall.toFixed(4)} each, so the whole job would cost about $${projected.toFixed(0)}, more than $${ANCHOR_FINDER_STOP_USD.toFixed(0)} (estimate +40%).`);
+      return;
+    }
+  }
+  if (cost.usd > ANCHOR_FINDER_STOP_USD) {
+    anchorFinderPause(`Spend so far ($${cost.usd.toFixed(2)}) passed $${ANCHOR_FINDER_STOP_USD.toFixed(0)} (estimate +40%).`);
+  }
+}
+
+// Prepares a database image the same way the batch SMI does.
+async function anchorFinderRecordImage(recordId) {
+  const imagePath = path.join("/mnt/data/images", `record_${recordId}.jpg`);
+  if (!fs.existsSync(imagePath)) {
+    throw new Error(`anchorFinderRecordImage: image not found for record ${recordId}`);
+  }
+  const resized = await sharp(fs.readFileSync(imagePath))
+    .resize(1600, 1600, { fit: "inside", withoutEnlargement: true })
+    .jpeg({ quality: 90 })
+    .toBuffer();
+  return (resized.length > 4.5 * 1024 * 1024)
+    ? (await sharp(resized).jpeg({ quality: 75 }).toBuffer()).toString("base64")
+    : resized.toString("base64");
+}
+
+// Item keys: "r123" = database record 123; "a:rc2_3" = current anchor rc2_3.
+async function anchorFinderItemImage(key) {
+  if (anchorFinderImageCache.has(key)) return anchorFinderImageCache.get(key);
+  let base64;
+  if (key.startsWith("a:")) {
+    const m = key.match(/^a:rc([1-3])_([1-5])$/);
+    if (!m) throw new Error(`anchorFinderItemImage: bad anchor key ${key}`);
+    const anchor = anchorImages[parseInt(m[1])][parseInt(m[2])];
+    if (anchor === undefined) throw new Error(`anchorFinderItemImage: anchor ${key} is not loaded`);
+    base64 = anchor.base64;
+  } else {
+    base64 = await anchorFinderRecordImage(parseInt(key.slice(1)));
+  }
+  anchorFinderImageCache.set(key, base64);
+  return base64;
+}
+
+function anchorFinderItemTitle(key) {
+  if (key.startsWith("a:")) return "Untitled"; // same as the Anchor Test
+  const title = anchorFinderState.titles[key.slice(1)];
+  if (typeof title !== "string" || title.trim().length === 0) {
+    throw new Error(`anchorFinderItemTitle: title missing for ${key}`);
+  }
+  return title.trim();
+}
+
+// ---- Stage tasks ----
+
+async function anchorFinderClassTask(recordId) {
+  const base64 = await anchorFinderRecordImage(recordId);
+  const title = anchorFinderItemTitle(`r${recordId}`);
+  const { json } = await anchorFinderCallAI([
+    { type: "image_url", image_url: { url: `data:image/jpeg;base64,${base64}` } },
+    { type: "text", text: `TITLE: ${title}\n\n${SMI_CLASSIFY_PROMPT}` }
+  ], 1000, "class");
+  if (typeof json.photorealism !== "boolean") throw new Error(`class (record ${recordId}): photorealism must be true or false`);
+  if (typeof json.recognizable !== "boolean") throw new Error(`class (record ${recordId}): recognizable must be true or false`);
+  if (typeof json.reason !== "string" || json.reason.trim().length === 0) throw new Error(`class (record ${recordId}): reason missing`);
+  const rc = json.photorealism === true ? 3 : (json.recognizable === true ? 2 : 1);
+  anchorFinderState.classResults[recordId] = { rc, reason: json.reason.trim() };
+}
+
+function anchorFinderRoughPrompt(rc) {
+  const classRubric = SMI_CLASS_RUBRICS[rc];
+  if (classRubric === undefined) throw new Error(`anchorFinderRoughPrompt: no rubric for class ${rc}`);
+  return `ROUGH STRENGTH RATING
+
+Look at the painting above. Its title is given only because it can help interpret what is shown. The painting belongs to the class described below.
+
+Question: "Using the rubric below, how strong is this painting, from 1 (weakest) to 5 (strongest)?"
+
+${SMI_SHARED_RUBRIC}
+
+${classRubric}
+
+Rules:
+${SMI_NO_ARTIST_RULES}
+- FIRST write a one- or two-sentence reason using the rubric, THEN give the score that matches it.
+- The score is a number from 1 to 5 in steps of 0.25.
+
+Return ONLY valid JSON in exactly this shape:
+{ "reason": "...", "score": 3.25 }`;
+}
+
+async function anchorFinderRoughTask(recordId) {
+  const classResult = anchorFinderState.classResults[recordId];
+  if (classResult === undefined) throw new Error(`rough (record ${recordId}): class result missing`);
+  const base64 = await anchorFinderRecordImage(recordId);
+  const title = anchorFinderItemTitle(`r${recordId}`);
+  const { json } = await anchorFinderCallAI([
+    { type: "image_url", image_url: { url: `data:image/jpeg;base64,${base64}` } },
+    { type: "text", text: `TITLE: ${title}\n\n${anchorFinderRoughPrompt(classResult.rc)}` }
+  ], 1000, "rough");
+  if (typeof json.score !== "number" || json.score < 1 || json.score > 5) {
+    throw new Error(`rough (record ${recordId}): score must be a number from 1 to 5, got ${json.score}`);
+  }
+  if (typeof json.reason !== "string" || json.reason.trim().length === 0) throw new Error(`rough (record ${recordId}): reason missing`);
+  anchorFinderState.roughResults[recordId] = { score: json.score, reason: json.reason.trim() };
+}
+
+async function anchorFinderPairTask(pairIndex) {
+  const pair = anchorFinderState.pairs[pairIndex];
+  if (pair === undefined) throw new Error(`tournament: pair ${pairIndex} missing`);
+  const refBase64 = await anchorFinderItemImage(pair.ref);
+  const judgeBase64 = await anchorFinderItemImage(pair.judge);
+  const { json } = await anchorFinderCallAI([
+    { type: "text", text: "REFERENCE painting:" },
+    { type: "image_url", image_url: { url: `data:image/jpeg;base64,${refBase64}` } },
+    { type: "text", text: `PAINTING TO JUDGE (title: ${anchorFinderItemTitle(pair.judge)}):` },
+    { type: "image_url", image_url: { url: `data:image/jpeg;base64,${judgeBase64}` } },
+    { type: "text", text: buildSMIPairwisePrompt(pair.rc) }
+  ], 1500, "tournament");
+  if (!Object.prototype.hasOwnProperty.call(SMI_JUDGMENT_STRENGTH, json.judgment)) {
+    throw new Error(`tournament (pair ${pairIndex}): invalid judgment "${json.judgment}"`);
+  }
+  if (typeof json.reason !== "string" || json.reason.trim().length === 0) throw new Error(`tournament (pair ${pairIndex}): reason missing`);
+  anchorFinderState.pairResults[pairIndex] = {
+    judgment: json.judgment,
+    strength: SMI_JUDGMENT_STRENGTH[json.judgment],
+    reason: json.reason.trim()
+  };
+}
+
+// ---- Shortlist ----
+
+function anchorFinderBuildShortlist() {
+  const state = anchorFinderState;
+  state.shortlist = { 1: [], 2: [], 3: [] };
+  for (let rc = 1; rc <= 3; rc++) {
+    const candidates = state.recordIds.filter(id =>
+      state.classResults[id] !== undefined && state.classResults[id].rc === rc && state.roughResults[id] !== undefined);
+    const chosen = new Set();
+    for (let level = 1; level <= 5; level++) {
+      const nearest = candidates
+        .filter(id => !chosen.has(id))
+        .sort((a, b) => {
+          const da = Math.abs(state.roughResults[a].score - level);
+          const db = Math.abs(state.roughResults[b].score - level);
+          return da !== db ? da - db : a - b;
+        })
+        .slice(0, ANCHOR_FINDER_PER_LEVEL);
+      nearest.forEach(id => chosen.add(id));
+    }
+    const keys = [...chosen].map(id => `r${id}`);
+    for (let level = 1; level <= 5; level++) keys.push(`a:rc${rc}_${level}`);
+    state.shortlist[rc] = keys;
+  }
+  state.pairs = [];
+  for (let rc = 1; rc <= 3; rc++) {
+    const keys = state.shortlist[rc];
+    for (let i = 0; i < keys.length; i++) {
+      for (let j = i + 1; j < keys.length; j++) {
+        const swap = Math.random() < 0.5;
+        state.pairs.push({ rc, ref: swap ? keys[j] : keys[i], judge: swap ? keys[i] : keys[j] });
+      }
+    }
+  }
+  console.log(`Anchor finder shortlist: RC1 ${state.shortlist[1].length}, RC2 ${state.shortlist[2].length}, RC3 ${state.shortlist[3].length} items; ${state.pairs.length} pairs`);
+}
+
+// ---- Runner ----
+
+function anchorFinderPending(stage) {
+  const state = anchorFinderState;
+  const failed = new Set(state.failures.filter(f => f.stage === stage).map(f => String(f.item)));
+  if (stage === "class") {
+    return state.recordIds.filter(id => state.classResults[id] === undefined && !failed.has(String(id)));
+  }
+  if (stage === "rough") {
+    return state.recordIds.filter(id => state.classResults[id] !== undefined && state.roughResults[id] === undefined && !failed.has(String(id)));
+  }
+  if (stage === "tournament") {
+    const pending = [];
+    state.pairs.forEach((p, idx) => {
+      if (state.pairResults[idx] === undefined && !failed.has(String(idx))) pending.push(idx);
+    });
+    return pending;
+  }
+  throw new Error(`anchorFinderPending: unknown stage ${stage}`);
+}
+
+async function anchorFinderRunStage(stage, taskFn) {
+  const tasks = anchorFinderPending(stage);
+  let next = 0;
+  let consecutiveFailures = 0;
+  const worker = async () => {
+    while (anchorFinderState.status === "running" && next < tasks.length) {
+      const item = tasks[next++];
+      try {
+        await taskFn(item);
+        consecutiveFailures = 0;
+      } catch (err) {
+        consecutiveFailures++;
+        anchorFinderState.failures.push({ stage, item, error: err.message, at: new Date().toISOString() });
+        console.error(`Anchor finder ${stage} ${item} FAILED: ${err.message}`);
+        if (consecutiveFailures >= ANCHOR_FINDER_MAX_CONSECUTIVE_FAILURES && anchorFinderState.status === "running") {
+          anchorFinderPause(`${consecutiveFailures} calls in a row failed. Last error: ${err.message}`);
+        }
+      }
+      if (anchorFinderState.status === "running") anchorFinderCheckCost();
+      anchorFinderSave(false);
+    }
+  };
+  const workers = [];
+  for (let w = 0; w < ANCHOR_FINDER_CONCURRENCY; w++) workers.push(worker());
+  await Promise.all(workers);
+  anchorFinderSave(true);
+}
+
+async function anchorFinderRunLoop() {
+  if (anchorFinderLoopRunning) return;
+  anchorFinderLoopRunning = true;
+  const state = anchorFinderState;
+  try {
+    while (state.status === "running") {
+      if (state.stage === "class") {
+        await anchorFinderRunStage("class", anchorFinderClassTask);
+        if (state.status === "running") { state.stage = "rough"; anchorFinderSave(true); }
+      } else if (state.stage === "rough") {
+        await anchorFinderRunStage("rough", anchorFinderRoughTask);
+        if (state.status === "running") {
+          anchorFinderBuildShortlist();
+          state.stage = "tournament";
+          anchorFinderSave(true);
+        }
+      } else if (state.stage === "tournament") {
+        await anchorFinderRunStage("tournament", anchorFinderPairTask);
+        if (state.status === "running") {
+          state.stage = "done";
+          state.status = "done";
+          state.pauseReason = null;
+          anchorFinderSave(true);
+          console.log(`Anchor finder FINISHED. Cost $${state.cost.usd.toFixed(2)} over ${state.cost.calls} calls`);
+        }
+      } else {
+        throw new Error(`anchorFinderRunLoop: unknown stage ${state.stage}`);
+      }
+    }
+  } catch (err) {
+    anchorFinderPause(`Stopped by an error: ${err.message}`);
+  } finally {
+    anchorFinderLoopRunning = false;
+  }
+}
+
+// ---- Ranking ----
+
+// Least-squares placement on the SMI scale: for every compared pair,
+// position(judge) - position(reference) should equal the judgment's value
+// (more = +0.5, slightly_less = -0.25, ...). Consistency = share of an item's
+// comparisons whose direction agrees with the final ranking.
+function anchorFinderRankClass(rc) {
+  const state = anchorFinderState;
+  const keys = state.shortlist[rc];
+  const edges = [];
+  state.pairs.forEach((p, idx) => {
+    if (p.rc === rc && state.pairResults[idx] !== undefined) {
+      edges.push({ ref: p.ref, judge: p.judge, d: state.pairResults[idx].strength });
+    }
+  });
+  const x = {};
+  const byItem = {};
+  keys.forEach(k => { x[k] = 0; byItem[k] = []; });
+  edges.forEach(e => { byItem[e.ref].push(e); byItem[e.judge].push(e); });
+
+  for (let iter = 0; iter < 500; iter++) {
+    keys.forEach(k => {
+      if (byItem[k].length === 0) return;
+      let sum = 0;
+      byItem[k].forEach(e => { sum += (e.judge === k) ? x[e.ref] + e.d : x[e.judge] - e.d; });
+      x[k] = sum / byItem[k].length;
+    });
+    const mean = keys.reduce((a, k) => a + x[k], 0) / keys.length;
+    keys.forEach(k => { x[k] -= mean; });
+  }
+
+  const ranked = keys.filter(k => byItem[k].length > 0);
+  if (ranked.length < 2) return { rc, items: [], suggestions: [], note: "Not enough comparisons yet." };
+  const lo = Math.min(...ranked.map(k => x[k]));
+  const hi = Math.max(...ranked.map(k => x[k]));
+  if (hi === lo) return { rc, items: [], suggestions: [], note: "All items placed equal; ranking not possible." };
+
+  const items = ranked.map(k => {
+    let agree = 0;
+    byItem[k].forEach(e => {
+      const predicted = x[e.judge] - x[e.ref];
+      if ((e.d > 0 && predicted > 0) || (e.d < 0 && predicted < 0) || (e.d === 0 && Math.abs(predicted) <= 0.25)) agree++;
+    });
+    const isAnchor = k.startsWith("a:");
+    const recordId = isAnchor ? null : parseInt(k.slice(1));
+    return {
+      key: k,
+      label: isAnchor ? `current anchor ${k.slice(2)}` : `record ${recordId}`,
+      recordId,
+      title: isAnchor ? "Untitled" : state.titles[recordId],
+      rough: isAnchor ? null : state.roughResults[recordId].score,
+      position: x[k],
+      scaled: 1 + 4 * (x[k] - lo) / (hi - lo),
+      comparisons: byItem[k].length,
+      consistency: agree / byItem[k].length,
+      imagePath: isAnchor ? `/anchors/${k.slice(2)}.jpg` : `/api/records/${recordId}/full-image`
+    };
+  }).sort((a, b) => a.position - b.position);
+
+  // Suggest 5 evenly spaced items among the consistent ones.
+  const qualified = items.filter(it => it.consistency >= ANCHOR_FINDER_SUGGEST_MIN_CONSISTENCY);
+  const suggestions = [];
+  let note = null;
+  if (qualified.length < 5) {
+    note = `Only ${qualified.length} items reach ${ANCHOR_FINDER_SUGGEST_MIN_CONSISTENCY * 100}% consistency, so fewer than 5 suggestions.`;
+  }
+  if (qualified.length > 0) {
+    const qlo = qualified[0].position;
+    const qhi = qualified[qualified.length - 1].position;
+    const used = new Set();
+    for (let level = 1; level <= 5 && used.size < qualified.length; level++) {
+      const target = qlo + (level - 1) * (qhi - qlo) / 4;
+      let best = null;
+      qualified.forEach(it => {
+        if (used.has(it.key)) return;
+        if (best === null || Math.abs(it.position - target) < Math.abs(best.position - target)) best = it;
+      });
+      used.add(best.key);
+      suggestions.push({ level, key: best.key });
+    }
+  }
+  return { rc, items, suggestions, note };
+}
+
+function anchorFinderStatusSummary() {
+  const state = anchorFinderState;
+  const failuresByStage = { class: 0, rough: 0, tournament: 0 };
+  state.failures.forEach(f => { failuresByStage[f.stage] += 1; });
+  return {
+    exists: true,
+    status: state.status,
+    stage: state.stage,
+    pauseReason: state.pauseReason,
+    model: state.model,
+    startedAt: state.startedAt,
+    updatedAt: state.updatedAt,
+    eligible: state.recordIds.length,
+    skipped: state.skipped.length,
+    classDone: Object.keys(state.classResults).length,
+    roughDone: Object.keys(state.roughResults).length,
+    pairsTotal: state.pairs.length,
+    pairsDone: Object.keys(state.pairResults).length,
+    failures: failuresByStage,
+    cost: {
+      usd: state.cost.usd,
+      calls: state.cost.calls,
+      projectedUsd: state.cost.projectedUsd,
+      estimateUsd: ANCHOR_FINDER_ESTIMATE_USD,
+      stopUsd: ANCHOR_FINDER_STOP_USD,
+      override: state.costOverride === true
+    }
+  };
+}
+
+// ---- Endpoints (used by the Maintenance page) ----
+
+app.get("/api/anchor-finder/status", (req, res) => {
+  try {
+    const state = anchorFinderLoad();
+    if (state === null) return res.json({ exists: false });
+    res.json(anchorFinderStatusSummary());
+  } catch (err) {
+    console.error("Anchor finder status error:", err);
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.post("/api/anchor-finder/start", (req, res) => {
+  try {
+    const existing = anchorFinderLoad();
+    if (existing !== null) {
+      return res.status(409).json({ error: "A job already exists. Resume it, or Reset it first." });
+    }
+    assertAnchorsReady("anchor finder start");
+    const data = readDatabase();
+    const recordIds = [];
+    const skipped = [];
+    const titles = {};
+    data.records.forEach(r => {
+      const id = parseInt(r.id);
+      if (typeof r.title !== "string" || r.title.trim().length === 0) {
+        skipped.push({ id, reason: "no title" });
+        return;
+      }
+      if (!fs.existsSync(path.join("/mnt/data/images", `record_${id}.jpg`))) {
+        skipped.push({ id, reason: "no image file" });
+        return;
+      }
+      recordIds.push(id);
+      titles[id] = r.title;
+    });
+    if (recordIds.length === 0) {
+      return res.status(400).json({ error: "No database records have both a title and an image." });
+    }
+    anchorFinderState = {
+      version: 1,
+      model: ANCHOR_FINDER_MODEL,
+      promptVersion: SMI_PROMPT_VERSION,
+      rubricVersion: SMI_RUBRIC_VERSION,
+      anchorSet: anchorSetHash,
+      status: "running",
+      stage: "class",
+      pauseReason: null,
+      startedAt: new Date().toISOString(),
+      updatedAt: null,
+      recordIds,
+      titles,
+      skipped,
+      classResults: {},
+      roughResults: {},
+      shortlist: null,
+      pairs: [],
+      pairResults: {},
+      failures: [],
+      cost: { inputTokens: 0, outputTokens: 0, usd: 0, calls: 0, classCalls: 0, classUsd: 0, projectedUsd: null },
+      costCheckDone: false,
+      costOverride: false
+    };
+    anchorFinderImageCache.clear();
+    anchorFinderSave(true);
+    console.log(`Anchor finder STARTED: ${recordIds.length} images, ${skipped.length} skipped`);
+    anchorFinderRunLoop();
+    res.json(anchorFinderStatusSummary());
+  } catch (err) {
+    console.error("Anchor finder start error:", err);
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.post("/api/anchor-finder/pause", (req, res) => {
+  try {
+    const state = anchorFinderLoad();
+    if (state === null) return res.status(404).json({ error: "No job exists." });
+    if (state.status !== "running") return res.status(409).json({ error: `Job is ${state.status}, not running.` });
+    anchorFinderPause("Paused from the Maintenance page.");
+    res.json(anchorFinderStatusSummary());
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// Body: { overrideCost: true } to continue past a cost pause; { retryFailed: true }
+// to retry the failed calls of the current stage.
+app.post("/api/anchor-finder/resume", (req, res) => {
+  try {
+    const state = anchorFinderLoad();
+    if (state === null) return res.status(404).json({ error: "No job exists." });
+    if (state.status !== "paused") return res.status(409).json({ error: `Job is ${state.status}, not paused.` });
+    if (anchorFinderLoopRunning) return res.status(409).json({ error: "The job is still finishing its current calls. Try again in a minute." });
+    if (req.body !== undefined && req.body.overrideCost === true) state.costOverride = true;
+    if (req.body !== undefined && req.body.retryFailed === true) {
+      state.failures = state.failures.filter(f => f.stage !== state.stage);
+    }
+    state.status = "running";
+    state.pauseReason = null;
+    anchorFinderSave(true);
+    console.log(`Anchor finder RESUMED at stage ${state.stage}`);
+    anchorFinderRunLoop();
+    res.json(anchorFinderStatusSummary());
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// Keeps the old job as a dated file instead of deleting it.
+app.post("/api/anchor-finder/reset", (req, res) => {
+  try {
+    const state = anchorFinderLoad();
+    if (state === null) return res.status(404).json({ error: "No job exists." });
+    if (state.status === "running" || anchorFinderLoopRunning) {
+      return res.status(409).json({ error: "Pause the job and wait for it to stop before resetting." });
+    }
+    const archivePath = path.join(ANCHOR_FINDER_DIR, `state_${Date.now()}.json`);
+    fs.renameSync(ANCHOR_FINDER_STATE_PATH, archivePath);
+    anchorFinderState = null;
+    anchorFinderImageCache.clear();
+    console.log(`Anchor finder reset; old job kept at ${archivePath}`);
+    res.json({ exists: false, archivedTo: archivePath });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.get("/api/anchor-finder/results", (req, res) => {
+  try {
+    const state = anchorFinderLoad();
+    if (state === null) return res.status(404).json({ error: "No job exists." });
+    if (state.shortlist === null) {
+      return res.status(409).json({ error: `No ranking yet: the job is at stage "${state.stage}".` });
+    }
+    res.json({
+      status: anchorFinderStatusSummary(),
+      complete: state.stage === "done",
+      classes: [1, 2, 3].map(rc => anchorFinderRankClass(rc)),
+      skipped: state.skipped,
+      failures: state.failures
+    });
+  } catch (err) {
+    console.error("Anchor finder results error:", err);
+    res.status(500).json({ error: err.message });
+  }
+});
+
 app.use(express.static("public"));
 
 // ====================
@@ -4091,6 +4794,11 @@ app.listen(PORT, async () => {
   } catch (err) {
     console.error("FATAL: SMI anchor initialization failed:", err.message);
     process.exit(1);
+  }
+  try {
+    anchorFinderOnStartup();
+  } catch (err) {
+    console.error("ANCHOR FINDER: could not read its saved job at startup:", err.message);
   }
 });
 
@@ -4138,3 +4846,4 @@ async function initializeAnchors() {
   anchorSetHash = crypto.createHash("sha256").update(hashes.join("|")).digest("hex").slice(0, 12);
   console.log(`All 15 SMI anchors loaded. Anchor set fingerprint: ${anchorSetHash}`);
 }
+
