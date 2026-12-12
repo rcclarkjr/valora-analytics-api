@@ -155,7 +155,7 @@ let anchorSetHash = null;
 
 // Change these whenever the prompt or rubric wording changes, so stored
 // scores can be traced to the exact method that produced them.
-const SMI_PROMPT_VERSION = "SMI-RC-PAIRWISE-6";
+const SMI_PROMPT_VERSION = "SMI-RC-ONE-ANCHOR-7";
 const SMI_RUBRIC_VERSION = "RC-RUBRIC-3";
 const SMI_RUNS = 2;                 // independent scoring runs per painting; their average is kept
 
@@ -301,10 +301,9 @@ function buildSMIPairwisePrompt(rc) {
   }
   return `SMI COMPARISON
 
-Above are five REFERENCE paintings labelled ANCHOR 1 to ANCHOR 5, followed by one PAINTING TO JUDGE with its title. All six belong to the same representational class. The title is given only because it can help interpret what is shown.
+Above are two paintings: a REFERENCE painting, then the PAINTING TO JUDGE with its title. Both belong to the same representational class. The title is given only because it can help interpret what is shown.
 
-Compare the PAINTING TO JUDGE with each anchor, one at a time, and answer for each:
-"Using the rubric below, is the PAINTING TO JUDGE a stronger or weaker painting than this anchor?"
+Question: "Using the rubric below, is the PAINTING TO JUDGE a stronger or weaker painting than the REFERENCE?"
 
 ${SMI_SHARED_RUBRIC}
 
@@ -312,27 +311,22 @@ ${classRubric}
 
 Rules:
 ${SMI_NO_ARTIST_RULES}
-- Each comparison is independent: compare the painting with that one anchor only.
-- Use exactly one of these judgments for each anchor:
-  "much_less"     = the painting is far weaker than the anchor
+- FIRST write a one- or two-sentence reason comparing the two paintings using the rubric, THEN choose the judgment that matches your reason. The judgment must agree with the reason: if your reason says the two are equal or nearly identical, the judgment must be "about_same"; if it says the PAINTING TO JUDGE is weaker, it must be one of the "less" options; if stronger, one of the "more" options.
+- Use exactly one of these judgments:
+  "much_less"     = the painting is far weaker than the reference
   "less"          = the painting is clearly weaker
   "slightly_less" = the painting is a little weaker
   "about_same"    = equal; use this only when you truly cannot tell which is stronger
   "slightly_more" = the painting is a little stronger
   "more"          = the painting is clearly stronger
   "much_more"     = the painting is far stronger
-- For each anchor, FIRST write a one-sentence reason comparing the two paintings using the rubric, THEN choose the judgment that matches your reason. The judgment must agree with the reason: if your reason says the two are equal or nearly identical, the judgment must be "about_same"; if it says the painting is weaker, the judgment must be one of the "less" options; if stronger, one of the "more" options.
+- Then write a summary of the PAINTING TO JUDGE on its own (not the reference).
 - Do NOT give any numeric score, rating, or level anywhere in your answer.
 
-Return ONLY valid JSON in exactly this shape, with all five anchors in order:
+Return ONLY valid JSON in exactly this shape:
 {
-  "comparisons": [
-    { "anchor": 1, "reason": "...", "judgment": "much_more" },
-    { "anchor": 2, "reason": "...", "judgment": "more" },
-    { "anchor": 3, "reason": "...", "judgment": "slightly_more" },
-    { "anchor": 4, "reason": "...", "judgment": "less" },
-    { "anchor": 5, "reason": "...", "judgment": "much_less" }
-  ],
+  "reason": "...",
+  "judgment": "slightly_more",
   "summary": "Two or three sentences describing the painting's strengths and weaknesses in plain language, with no numbers."
 }`;
 }
@@ -352,6 +346,7 @@ function buildSMIVersionStamp(model) {
     anchorSet: anchorSetHash,
     runs: SMI_RUNS,
     classification: "2 class calls; if they disagree, a 3rd call and the median class",
+    comparison: "one AI call per anchor (painting + one unlabelled reference), all in parallel",
     aggregation: "per run: end rule at anchors 1 and 5; no about_same = mean of the 2 bracketing anchor votes; one about_same at anchor k = mean of votes k-1,k,k+1; two+ about_same = median of those votes; contradiction = median of all 5 votes; then mean of runs"
   };
 }
@@ -430,7 +425,43 @@ async function decideRepresentationalClass(subjectBase64, title, label, model) {
   return { rc: medianRc, reason: chosen.reason, classVotes: answers.map(a => a.rc), classDisagreement: true };
 }
 
-// One scoring run: returns the validated comparisons + summary. Never returns a number.
+// One comparison call: the painting against ONE reference image. The AI is not
+// told which anchor or level it is; this code knows the level.
+async function compareWithOneAnchor(subjectBase64, title, rc, level, model) {
+  const content = [
+    { type: "text", text: "REFERENCE painting:" },
+    { type: "image_url", image_url: { url: `data:image/jpeg;base64,${anchorImages[rc][level].base64}` } },
+    { type: "text", text: `PAINTING TO JUDGE (title: ${title.trim()}):` },
+    { type: "image_url", image_url: { url: `data:image/jpeg;base64,${subjectBase64}` } },
+    { type: "text", text: buildSMIPairwisePrompt(rc) }
+  ];
+
+  const aiResponse = await callAIForSMI("scoring comparison", model, [{ role: "user", content }], 1500, 313);
+
+  if (aiResponse === null || typeof aiResponse !== "object") {
+    throw smiError(313, `compareWithOneAnchor (anchor ${level}): AI did not return a JSON object`);
+  }
+  if (typeof aiResponse.reason !== "string" || aiResponse.reason.trim().length === 0) {
+    throw smiError(313, `compareWithOneAnchor (anchor ${level}): AI response is missing the reason`);
+  }
+  if (!Object.prototype.hasOwnProperty.call(SMI_JUDGMENT_STRENGTH, aiResponse.judgment)) {
+    throw smiError(313, `compareWithOneAnchor (anchor ${level}): invalid judgment "${aiResponse.judgment}"`);
+  }
+  if (typeof aiResponse.summary !== "string" || aiResponse.summary.trim().length === 0) {
+    throw smiError(313, `compareWithOneAnchor (anchor ${level}): AI response is missing the summary`);
+  }
+
+  return {
+    anchor: level,
+    judgment: aiResponse.judgment,
+    strength: SMI_JUDGMENT_STRENGTH[aiResponse.judgment],
+    reason: aiResponse.reason.trim(),
+    summary: aiResponse.summary.trim()
+  };
+}
+
+// One scoring run = five separate comparison calls (one per anchor), in parallel.
+// Returns the comparisons + a summary. Never returns a number.
 async function runSMIPairwiseComparison(subjectBase64, title, rc, model) {
   if (typeof subjectBase64 !== "string" || subjectBase64.length === 0) {
     throw smiError(302, "runSMIPairwiseComparison: subjectBase64 is missing");
@@ -443,53 +474,20 @@ async function runSMIPairwiseComparison(subjectBase64, title, rc, model) {
   }
   assertAnchorsReady("runSMIPairwiseComparison");
 
-  const content = [];
-  for (let i = 1; i <= 5; i++) {
-    content.push({ type: "text", text: `ANCHOR ${i}:` });
-    content.push({ type: "image_url", image_url: { url: `data:image/jpeg;base64,${anchorImages[rc][i].base64}` } });
+  const calls = [];
+  for (let level = 1; level <= 5; level++) {
+    calls.push(compareWithOneAnchor(subjectBase64, title, rc, level, model));
   }
-  content.push({ type: "text", text: `PAINTING TO JUDGE (title: ${title.trim()}):` });
-  content.push({ type: "image_url", image_url: { url: `data:image/jpeg;base64,${subjectBase64}` } });
-  content.push({ type: "text", text: buildSMIPairwisePrompt(rc) });
+  const results = await Promise.all(calls);
 
-  const aiResponse = await callAIForSMI("scoring run", model, [{ role: "user", content }], 2000, 313);
-
-  if (aiResponse === null || typeof aiResponse !== "object") {
-    throw smiError(313, "runSMIPairwiseComparison: AI did not return a JSON object");
-  }
-  if (!Array.isArray(aiResponse.comparisons)) {
-    throw smiError(313, "runSMIPairwiseComparison: AI response is missing the comparisons array");
-  }
-  if (aiResponse.comparisons.length !== 5) {
-    throw smiError(313, `runSMIPairwiseComparison: expected 5 comparisons, got ${aiResponse.comparisons.length}`);
-  }
-  if (typeof aiResponse.summary !== "string" || aiResponse.summary.trim().length === 0) {
-    throw smiError(313, "runSMIPairwiseComparison: AI response is missing the summary");
-  }
-
-  const comparisons = aiResponse.comparisons.map((c, idx) => {
-    const expectedAnchor = idx + 1;
-    if (c === null || typeof c !== "object") {
-      throw smiError(313, `runSMIPairwiseComparison: comparison ${expectedAnchor} is not an object`);
-    }
-    if (c.anchor !== expectedAnchor) {
-      throw smiError(313, `runSMIPairwiseComparison: comparison ${expectedAnchor} has anchor ${c.anchor}; anchors must be 1–5 in order`);
-    }
-    if (!Object.prototype.hasOwnProperty.call(SMI_JUDGMENT_STRENGTH, c.judgment)) {
-      throw smiError(313, `runSMIPairwiseComparison: comparison ${expectedAnchor} has invalid judgment "${c.judgment}"`);
-    }
-    if (typeof c.reason !== "string" || c.reason.trim().length === 0) {
-      throw smiError(313, `runSMIPairwiseComparison: comparison ${expectedAnchor} is missing its reason`);
-    }
-    return {
-      anchor: expectedAnchor,
-      judgment: c.judgment,
-      strength: SMI_JUDGMENT_STRENGTH[c.judgment],
-      reason: c.reason.trim()
-    };
-  });
-
-  return { comparisons, summary: aiResponse.summary.trim() };
+  const comparisons = results.map(r => ({
+    anchor: r.anchor,
+    judgment: r.judgment,
+    strength: r.strength,
+    reason: r.reason
+  }));
+  // Summary from the comparison with the middle anchor.
+  return { comparisons, summary: results[2].summary };
 }
 
 // Pure code, no AI: turns five judgments into a position on the 1–5 scale.
