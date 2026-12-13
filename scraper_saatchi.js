@@ -12,6 +12,7 @@
 const https = require('https');
 const fs    = require('fs');
 const path  = require('path');
+const zlib  = require('zlib');
 
 // ── CLI argument parsing ──────────────────────────────────────
 const args  = process.argv.slice(2);
@@ -50,27 +51,52 @@ function writeProgress(status, current, total, message, results) {
 }
 
 // ── HTTP fetch (returns string) ───────────────────────────────
-function fetchUrl(url, retries = 3) {
+const REDIRECT_CODES = [301, 302, 303, 307, 308];
+const MAX_REDIRECTS  = 5;
+
+function fetchUrl(url, retries = 3, redirectsLeft = MAX_REDIRECTS) {
     return new Promise((resolve, reject) => {
         const attempt = (remaining) => {
             const req = https.get(url, {
                 headers: {
                     'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
                     'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
-                    'Accept-Language': 'en-US,en;q=0.5'
+                    'Accept-Language': 'en-US,en;q=0.5',
+                    'Accept-Encoding': 'gzip, deflate, br'
                 }
             }, (res) => {
-                if (res.statusCode === 301 || res.statusCode === 302) {
+                if (REDIRECT_CODES.includes(res.statusCode)) {
+                    res.resume();
                     const location = res.headers.location;
-                    if (location) return fetchUrl(location, remaining).then(resolve).catch(reject);
-                    return reject(new Error(`Redirect with no location header: ${url}`));
+                    if (location === undefined) {
+                        return reject(new Error(`Redirect (HTTP ${res.statusCode}) with no location header: ${url}`));
+                    }
+                    if (redirectsLeft < 1) {
+                        return reject(new Error(`Too many redirects fetching ${url}`));
+                    }
+                    // Location may be relative — resolve it against the current URL
+                    const nextUrl = new URL(location, url).toString();
+                    return fetchUrl(nextUrl, remaining, redirectsLeft - 1).then(resolve).catch(reject);
                 }
-                if (res.statusCode !== 200) {
-                    return reject(new Error(`HTTP ${res.statusCode} for ${url}`));
-                }
-                let body = '';
-                res.on('data', chunk => body += chunk);
-                res.on('end', () => resolve(body));
+                // Decompress if the site sent a compressed body
+                const encoding = res.headers['content-encoding'];
+                let stream = res;
+                if (encoding === 'gzip')    stream = res.pipe(zlib.createGunzip());
+                else if (encoding === 'deflate') stream = res.pipe(zlib.createInflate());
+                else if (encoding === 'br') stream = res.pipe(zlib.createBrotliDecompress());
+
+                const chunks = [];
+                stream.on('data', chunk => chunks.push(chunk));
+                stream.on('error', err => reject(new Error(`Could not decode response from ${url}: ${err.message}`)));
+                stream.on('end', () => {
+                    const body = Buffer.concat(chunks).toString('utf8');
+                    if (res.statusCode !== 200) {
+                        // Include the start of the body so a block page (e.g. Cloudflare) is visible in the log
+                        const snippet = body.replace(/\s+/g, ' ').slice(0, 200);
+                        return reject(new Error(`HTTP ${res.statusCode} for ${url} — response starts: ${snippet}`));
+                    }
+                    resolve(body);
+                });
             });
             req.on('error', (err) => {
                 if (remaining > 1) {
@@ -147,9 +173,9 @@ async function fetchExistingArtists() {
 function parseArtworkUrlsFromSitemap(xml) {
     const entries = [];
     // Split on <url> blocks and parse each one
-    const urlBlocks = xml.split(/<url>/i).slice(1); // first element is before any <url>
+    const urlBlocks = xml.split(/<url(?=[\s>])[^>]*>/i).slice(1); // first element is before any <url>
     for (const block of urlBlocks) {
-        const locMatch = block.match(/<loc>[\s]*(?:<!\[CDATA\[)?(https:\/\/www\.saatchiart\.com\/art\/Painting-[^\]<\s]+)(?:\]\]>)?[\s]*<\/loc>/i);
+        const locMatch = block.match(/<loc>[\s]*(?:<!\[CDATA\[)?(https:\/\/(?:www\.)?saatchiart\.com\/art\/Painting-[^\]<\s]+)(?:\]\]>)?[\s]*<\/loc>/i);
         if (!locMatch) continue;
         const url = locMatch[1].trim();
         const lastmodMatch = block.match(/<lastmod>([\d-]+)<\/lastmod>/i);
@@ -573,6 +599,8 @@ async function main() {
     let sitemapIndex   = 1;
     let urlCursor      = 0;         // how many URLs we have consumed from the buffer total (including skipped ones)
     let sitemapsExhausted = false;
+    let sitemapStopReason = null;   // why sitemap reading stopped (shown to the user if nothing was found)
+    let sitemapsRead      = 0;
 
     // Pre-load sitemaps until we have enough URLs to cover the SKIP offset
     writeProgress('collecting', 0, LIMIT, 'Reading sitemaps...');
@@ -582,11 +610,16 @@ async function main() {
         try {
             const xml   = await fetchUrl(sitemapUrl);
             const found = parseArtworkUrlsFromSitemap(xml);
+            sitemapsRead++;
             console.log(`  Sitemap ${sitemapIndex}: ${found.length} painting URLs`);
+            if (found.length === 0) {
+                console.warn(`  Sitemap ${sitemapIndex} contained no painting URLs — response starts: ${xml.replace(/\s+/g, ' ').slice(0, 200)}`);
+            }
             urlBuffer.push(...found);
             await delay(1000);
         } catch (err) {
             console.warn(`  Sitemap ${sitemapIndex} failed: ${err.message} — no more sitemaps.`);
+            sitemapStopReason = `Sitemap ${sitemapIndex} failed: ${err.message}`;
             sitemapsExhausted = true;
             break;
         }
@@ -594,7 +627,12 @@ async function main() {
     }
 
     if (urlBuffer.length <= SKIP) {
-        writeProgress('error', 0, LIMIT, 'No artwork URLs found after applying skip offset.');
+        if (sitemapStopReason === null) {
+            throw new Error('main: sitemap loop ended without enough URLs and without a recorded reason.');
+        }
+        const msg = `Only ${urlBuffer.length} painting URLs found in ${sitemapsRead} sitemap(s), not enough for skip ${SKIP}. ${sitemapStopReason}`;
+        console.error(msg);
+        writeProgress('error', 0, LIMIT, msg);
         process.exit(1);
     }
 
@@ -646,7 +684,9 @@ async function main() {
             record.dateAdded = lastmod || new Date().toISOString().slice(0, 10);
 
             // ── Skip artists already in the database ─────────────────
-            const normalizedArtist = (record.artistName || '').trim().toLowerCase();
+            const normalizedArtist = typeof record.artistName === 'string'
+                ? record.artistName.trim().toLowerCase()
+                : '';
             if (normalizedArtist && normalizedArtist !== 'missing' && existingArtists.has(normalizedArtist)) {
                 console.warn(`  SKIPPED — artist already in database: ${record.artistName}`);
                 continue;
