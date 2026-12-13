@@ -1949,6 +1949,50 @@ app.post("/api/smi/anchor-test/run", async (req, res) => {
   }
 });
 
+// SMI repeat test: scores one database record on a named engine, exactly like
+// the batch SMI, but saves nothing. Used to compare engines' repeatability.
+app.post("/api/smi/repeat-test/run", async (req, res) => {
+  const { model, recordId } = req.body;
+  if (typeof model !== "string" || !VALID_AI_MODELS.includes(model)) {
+    return sendSMIError(res, 400, 310, `repeat test: invalid model "${model}"`);
+  }
+  const id = parseInt(recordId, 10);
+  if (isNaN(id)) {
+    return sendSMIError(res, 400, 399, `repeat test: invalid recordId "${recordId}"`);
+  }
+  try {
+    assertAnchorsReady("repeat test");
+  } catch (err) {
+    return sendSMIError(res, 503, 301, err.message);
+  }
+  try {
+    const record = readDatabase().records.find(r => parseInt(r.id) === id);
+    if (record === undefined) {
+      return sendSMIError(res, 404, 399, `repeat test: record ${id} not found`);
+    }
+    if (typeof record.title !== "string" || record.title.trim().length === 0) {
+      return sendSMIError(res, 400, 304, `repeat test: record ${id} has no title`);
+    }
+    const subjectBase64 = await anchorFinderRecordImage(id);
+    const result = await computeSMI(subjectBase64, record.title, `repeat test record ${id} on ${model}`, model);
+    res.json({
+      recordId: id,
+      model,
+      smi: result.smi,
+      rc: result.rc,
+      rcVotes: result.rcVotes,
+      rcDisagreement: result.rcDisagreement,
+      contradiction: result.contradiction,
+      runRawScores: result.runRawScores
+    });
+  } catch (err) {
+    if (err.smiCode !== undefined) {
+      return sendSMIError(res, err.smiCode === 301 ? 503 : 500, err.smiCode, `repeat test record ${id} on ${model}: ${err.message}`);
+    }
+    return sendSMIError(res, 500, 399, `repeat test record ${id} on ${model}: uncoded error: ${err.stack}`);
+  }
+});
+
 // Error handler function
 function handleApiError(error, res) {
   console.error("Error in API endpoint:", error);
@@ -4806,8 +4850,7 @@ const AFV2_STATE_PATH = path.join(ANCHOR_FINDER_DIR, "v2_state.json");
 const AFV2_LOCK_POOL_PER_LEVEL = 20;
 const AFV2_LOCK_CALLS = 3;
 const AFV2_SHORTLIST_PER_LEVEL = 13;
-const AFV2_ESTIMATE_USD = 155;                  // estimate given to Robert
-const AFV2_STOP_USD = AFV2_ESTIMATE_USD * 1.4;  // Robert: stop only past +40%
+const AFV2_ESTIMATE_USD = 155;                  // estimate for the 2026-12-12 run (jobs from then lack a stored estimate)
 const AFV2_MIN_CONSISTENCY = 0.75;              // to be eligible as an anchor
 const AFV2_EXHAUSTIVE_LIMIT = 50000;            // try every set if there are this few
 const AFV2_RANDOM_SETS = 100000;                // otherwise this many random sets
@@ -4883,7 +4926,8 @@ function afv2Rough(recordId) {
 // fewer than 20 calls yet uses its prior: run 1's measured cost for that kind of call.
 function afv2RemainingCalls() {
   const s = afv2State;
-  const remaining = { retry: 0, lock: 0, tournament: 0 };
+  const remaining = { base: 0, retry: 0, lock: 0, tournament: 0 };
+  remaining.base = afv2Pending("baseClass").length + s.run1.recordIds.filter(id => s.run1.roughResults[id] === undefined).length;
   remaining.retry = afv2Pending("retryClass").length + afv2Pending("retryRough").length;
   if (s.lockPool === null) {
     remaining.lock = 3 * (5 * AFV2_LOCK_POOL_PER_LEVEL + 5) * AFV2_LOCK_CALLS;
@@ -4903,7 +4947,7 @@ function afv2Project() {
   const s = afv2State;
   const remaining = afv2RemainingCalls();
   let projected = s.cost.usd;
-  ["retry", "lock", "tournament"].forEach(stage => {
+  Object.keys(s.cost.byStage).forEach(stage => {
     const st = s.cost.byStage[stage];
     const perCall = st.calls >= 20 ? st.usd / st.calls : s.cost.priorPerCall[stage];
     projected += remaining[stage] * perCall;
@@ -4912,9 +4956,17 @@ function afv2Project() {
   return projected;
 }
 
+// Stop line = the job's own starting estimate + 40% (Robert). Jobs started
+// before the estimate was stored used the fixed $155 estimate.
+function afv2StopUsd(s) {
+  const estimate = s.cost.estimateUsd !== undefined ? s.cost.estimateUsd : AFV2_ESTIMATE_USD;
+  return estimate * 1.4;
+}
+
 function afv2CheckCost() {
   const s = afv2State;
   const projected = afv2Project();
+  const AFV2_STOP_USD = afv2StopUsd(s);
   if (s.costOverride === true) return;
   if (s.cost.usd > AFV2_STOP_USD) {
     afv2Pause(`Spend so far ($${s.cost.usd.toFixed(2)}) passed $${AFV2_STOP_USD.toFixed(0)} (estimate +40%).`);
@@ -4971,22 +5023,35 @@ async function afv2AskClass(key, stage) {
 
 // ---- Tasks ----
 
+async function afv2BaseClassTask(recordId) {
+  afv2State.run1.classResults[recordId] = await afv2AskClass(`r${recordId}`, "base");
+}
+
+async function afv2BaseRoughTask(recordId) {
+  afv2State.run1.roughResults[recordId] = await afv2AskRough(recordId, "base");
+}
+
 async function afv2RetryClassTask(recordId) {
   afv2State.retryClass[recordId] = await afv2AskClass(`r${recordId}`, "retry");
 }
 
 async function afv2RetryRoughTask(recordId) {
+  afv2State.retryRough[recordId] = await afv2AskRough(recordId, "retry");
+}
+
+async function afv2AskRough(recordId, stage) {
   const c = afv2Class(recordId);
+  if (c === undefined) throw new Error(`rough (record ${recordId}): class missing`);
   const base64 = await afv2ItemImage(`r${recordId}`);
   const { json } = await anchorFinderCallAI([
     { type: "image_url", image_url: { url: `data:image/jpeg;base64,${base64}` } },
     { type: "text", text: `TITLE: ${afv2ItemTitle(`r${recordId}`)}\n\n${anchorFinderRoughPrompt(c.rc)}` }
-  ], 1000, "retry", afv2AddCost);
+  ], 1000, stage, afv2AddCost);
   if (typeof json.score !== "number" || json.score < 1 || json.score > 5) {
     throw new Error(`rough (record ${recordId}): score must be a number from 1 to 5, got ${json.score}`);
   }
   if (typeof json.reason !== "string" || json.reason.trim().length === 0) throw new Error(`rough (record ${recordId}): reason missing`);
-  afv2State.retryRough[recordId] = { score: json.score, reason: json.reason.trim() };
+  return { score: json.score, reason: json.reason.trim() };
 }
 
 // Lock task item = "key#n" (n = 0, 1, 2).
@@ -5087,6 +5152,12 @@ function afv2BuildShortlist() {
 function afv2Pending(stage) {
   const s = afv2State;
   const failed = new Set(s.failures.filter(f => f.stage === stage).map(f => String(f.item)));
+  if (stage === "baseClass") {
+    return s.run1.recordIds.filter(id => s.run1.classResults[id] === undefined && !failed.has(String(id)));
+  }
+  if (stage === "baseRough") {
+    return s.run1.recordIds.filter(id => s.run1.classResults[id] !== undefined && s.run1.roughResults[id] === undefined && !failed.has(String(id)));
+  }
   if (stage === "retryClass") {
     return s.run1FailedClassIds.filter(id => s.retryClass[id] === undefined && !failed.has(String(id)));
   }
@@ -5149,7 +5220,16 @@ async function afv2RunLoop() {
   const s = afv2State;
   try {
     while (s.status === "running") {
-      if (s.stage === "retry") {
+      if (s.stage === "base") {
+        await afv2RunStage("baseClass", afv2BaseClassTask);
+        if (s.status === "running") await afv2RunStage("baseRough", afv2BaseRoughTask);
+        if (s.status === "running") {
+          // Images whose class call failed get one more try in the retry step.
+          s.run1FailedClassIds = s.run1.recordIds.filter(id => s.run1.classResults[id] === undefined);
+          s.stage = "retry";
+          afv2Save(true);
+        }
+      } else if (s.stage === "retry") {
         await afv2RunStage("retryClass", afv2RetryClassTask);
         if (s.status === "running") await afv2RunStage("retryRough", afv2RetryRoughTask);
         if (s.status === "running") { afv2BuildLockPool(); s.stage = "lock"; afv2Save(true); }
@@ -5399,7 +5479,7 @@ async function afv2SelectForClass(rc) {
 
 function afv2StatusSummary() {
   const s = afv2State;
-  const failuresByStage = { retryClass: 0, retryRough: 0, lock: 0, tournament: 0 };
+  const failuresByStage = { baseClass: 0, baseRough: 0, retryClass: 0, retryRough: 0, lock: 0, tournament: 0 };
   s.failures.forEach(f => { failuresByStage[f.stage] += 1; });
   const lockItems = s.lockPool === null ? null : [1, 2, 3].reduce((n, rc) => n + s.lockPool[rc].length, 0) * AFV2_LOCK_CALLS;
   const lockDone = Object.values(s.lockVotes).reduce((n, v) => n + Object.keys(v).length, 0);
@@ -5411,6 +5491,11 @@ function afv2StatusSummary() {
     pauseReason: s.pauseReason,
     startedAt: s.startedAt,
     updatedAt: s.updatedAt,
+    base: {
+      total: s.run1.recordIds.length,
+      classDone: Object.keys(s.run1.classResults).length,
+      roughDone: Object.keys(s.run1.roughResults).length
+    },
     retry: {
       ids: s.run1FailedClassIds,
       classDone: Object.keys(s.retryClass).length,
@@ -5427,8 +5512,8 @@ function afv2StatusSummary() {
       calls: s.cost.calls,
       byStage: s.cost.byStage,
       projectedUsd: s.cost.projectedUsd,
-      estimateUsd: AFV2_ESTIMATE_USD,
-      stopUsd: AFV2_STOP_USD,
+      estimateUsd: s.cost.estimateUsd !== undefined ? s.cost.estimateUsd : AFV2_ESTIMATE_USD,
+      stopUsd: afv2StopUsd(s),
       override: s.costOverride === true
     }
   };
@@ -5449,34 +5534,58 @@ app.get("/api/anchor-finder-v2/status", (req, res) => {
   }
 });
 
+// Cost per call measured on the 2026-12-12 runs (Sonnet 5.5); used for the
+// projection until a stage has 20 calls of its own.
+const AFV2_MEASURED_CLASS_USD = 0.0039;
+const AFV2_MEASURED_PAIR_USD = 0.0104;
+
+// Body: { reuse: true } reuses the class and rough scores saved by the earlier
+// run (skipping that pass); { reuse: false } does the class and rough pass fresh.
 app.post("/api/anchor-finder-v2/start", (req, res) => {
   try {
-    if (afv2Load() !== null) return res.status(409).json({ error: "A v2 job already exists. Resume it, or Reset it first." });
-    const run1 = anchorFinderLoad();
-    if (run1 === null || run1.status !== "done") {
-      return res.status(409).json({ error: "Run 1 must be finished first (its class and rough scores are reused)." });
+    if (afv2Load() !== null) return res.status(409).json({ error: "A job already exists. Resume it, or Reset it first." });
+    if (req.body === undefined || typeof req.body.reuse !== "boolean") {
+      return res.status(400).json({ error: "reuse (true or false) is required" });
     }
-    assertAnchorsReady("anchor finder v2 start");
-    // Priors for the projection: run 1's measured cost per call.
-    const classPerCall = run1.cost.classUsd / run1.cost.classCalls;
-    const roughCalls = Object.keys(run1.roughResults).length;
-    const pairCalls = Object.keys(run1.pairResults).length;
-    if (pairCalls === 0) return res.status(409).json({ error: "Run 1 has no tournament results to measure cost from." });
-    const pairPerCall = (run1.cost.usd - classPerCall * (run1.cost.classCalls + roughCalls)) / pairCalls;
-    const failedClassIds = [...new Set(run1.failures.filter(f => f.stage === "class").map(f => parseInt(f.item)))]
-      .filter(id => run1.classResults[id] === undefined);
+    assertAnchorsReady("anchor finder start");
+    let base;
+    let stage;
+    let failedClassIds = [];
+    if (req.body.reuse === true) {
+      const run1 = anchorFinderLoad();
+      if (run1 === null || run1.status !== "done") {
+        return res.status(409).json({ error: "There are no finished saved class and rough scores to reuse. Start fresh instead." });
+      }
+      base = { recordIds: run1.recordIds, titles: run1.titles, classResults: run1.classResults, roughResults: run1.roughResults };
+      failedClassIds = run1.recordIds.filter(id => run1.classResults[id] === undefined);
+      stage = "retry";
+    } else {
+      const data = readDatabase();
+      const recordIds = [];
+      const titles = {};
+      data.records.forEach(r => {
+        const id = parseInt(r.id);
+        if (typeof r.title !== "string" || r.title.trim().length === 0) return;
+        if (!fs.existsSync(path.join("/mnt/data/images", `record_${id}.jpg`))) return;
+        recordIds.push(id);
+        titles[id] = r.title;
+      });
+      if (recordIds.length === 0) return res.status(400).json({ error: "No database records have both a title and an image." });
+      base = { recordIds, titles, classResults: {}, roughResults: {} };
+      stage = "base";
+    }
     afv2State = {
-      version: 2,
+      version: 3,
       model: ANCHOR_FINDER_MODEL,
       promptVersion: SMI_PROMPT_VERSION,
       rubricVersion: SMI_RUBRIC_VERSION,
       anchorSet: anchorSetHash,
       status: "running",
-      stage: "retry",
+      stage,
       pauseReason: null,
       startedAt: new Date().toISOString(),
       updatedAt: null,
-      run1: { recordIds: run1.recordIds, titles: run1.titles, classResults: run1.classResults, roughResults: run1.roughResults },
+      run1: base,
       run1FailedClassIds: failedClassIds,
       retryClass: {},
       retryRough: {},
@@ -5490,20 +5599,20 @@ app.post("/api/anchor-finder-v2/start", (req, res) => {
       cost: {
         usd: 0,
         calls: 0,
-        byStage: { retry: { calls: 0, usd: 0 }, lock: { calls: 0, usd: 0 }, tournament: { calls: 0, usd: 0 } },
-        priorPerCall: { retry: classPerCall, lock: classPerCall, tournament: pairPerCall },
+        byStage: { base: { calls: 0, usd: 0 }, retry: { calls: 0, usd: 0 }, lock: { calls: 0, usd: 0 }, tournament: { calls: 0, usd: 0 } },
+        priorPerCall: { base: AFV2_MEASURED_CLASS_USD, retry: AFV2_MEASURED_CLASS_USD, lock: AFV2_MEASURED_CLASS_USD, tournament: AFV2_MEASURED_PAIR_USD },
         projectedUsd: null
       },
       costOverride: false
     };
     afv2ImageCache.clear();
-    afv2Project();
+    afv2State.cost.estimateUsd = afv2Project();
     afv2Save(true);
-    console.log(`Anchor finder v2 STARTED. Retrying ${failedClassIds.length} run-1 failures. Priors: class $${classPerCall.toFixed(4)}, pair $${pairPerCall.toFixed(4)}; projected $${afv2State.cost.projectedUsd.toFixed(0)}`);
+    console.log(`Anchor finder STARTED (${req.body.reuse ? "reusing saved class/rough" : "fresh class/rough pass"}), ${base.recordIds.length} images; projected $${afv2State.cost.projectedUsd.toFixed(0)}`);
     afv2RunLoop();
     res.json(afv2StatusSummary());
   } catch (err) {
-    console.error("Anchor finder v2 start error:", err);
+    console.error("Anchor finder start error:", err);
     res.status(500).json({ error: err.message });
   }
 });
@@ -5566,6 +5675,81 @@ app.get("/api/anchor-finder-v2/results", (req, res) => {
     res.json({ status: afv2StatusSummary(), classes: state.selection });
   } catch (err) {
     console.error("Anchor finder v2 results error:", err);
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// ====================
+// FIND AN ANCHOR'S SOURCE RECORD (read-only maintenance tool)
+// ====================
+// Compares one anchor image with every database image and returns the closest
+// matches. No AI, no changes to any record.
+//   Shape distance: difference hash (9x8 greyscale), 0 = identical, 64 = unrelated.
+//     Robust to resizing and recompression; 0-5 is almost surely the same picture.
+//   Color difference: average per-channel difference of 16x16 thumbnails (0-255).
+async function anchorSourceFingerprint(input) {
+  const grey = await sharp(input).resize(9, 8, { fit: "fill" }).greyscale().raw().toBuffer();
+  const bits = [];
+  for (let y = 0; y < 8; y++) {
+    for (let x = 0; x < 8; x++) bits.push(grey[y * 9 + x] > grey[y * 9 + x + 1] ? 1 : 0);
+  }
+  const color = await sharp(input).resize(16, 16, { fit: "fill" }).removeAlpha().raw().toBuffer();
+  const meta = await sharp(input).metadata();
+  if (meta.width === undefined || meta.height === undefined) {
+    throw new Error("anchorSourceFingerprint: image size missing");
+  }
+  return { bits, color, aspect: meta.width / meta.height };
+}
+
+app.get("/api/smi/anchor-source/:anchor", async (req, res) => {
+  try {
+    const anchor = req.params.anchor;
+    if (!/^rc[1-3]_[1-5]$/.test(anchor)) {
+      return res.status(400).json({ error: "anchor must look like rc1_4" });
+    }
+    const anchorPath = path.join(__dirname, "public", "anchors", `${anchor}.jpg`);
+    if (!fs.existsSync(anchorPath)) return res.status(404).json({ error: `${anchor}.jpg not found` });
+    const target = await anchorSourceFingerprint(fs.readFileSync(anchorPath));
+
+    const data = readDatabase();
+    const matches = [];
+    const problems = [];
+    const ids = data.records.map(r => parseInt(r.id));
+    const titles = {};
+    data.records.forEach(r => { titles[parseInt(r.id)] = r.title; });
+    for (let i = 0; i < ids.length; i += 8) {
+      await Promise.all(ids.slice(i, i + 8).map(async id => {
+        const imagePath = path.join("/mnt/data/images", `record_${id}.jpg`);
+        if (!fs.existsSync(imagePath)) { problems.push({ id, error: "no image file" }); return; }
+        try {
+          const fp = await anchorSourceFingerprint(fs.readFileSync(imagePath));
+          let shape = 0;
+          for (let b = 0; b < 64; b++) if (fp.bits[b] !== target.bits[b]) shape++;
+          let colorSum = 0;
+          for (let c = 0; c < target.color.length; c++) colorSum += Math.abs(fp.color[c] - target.color[c]);
+          matches.push({
+            recordId: id,
+            title: titles[id] === undefined ? null : titles[id],
+            shapeDistance: shape,
+            colorDifference: colorSum / target.color.length,
+            aspectRatio: fp.aspect,
+            imagePath: `/api/records/${id}/full-image`
+          });
+        } catch (err) {
+          problems.push({ id, error: err.message });
+        }
+      }));
+    }
+    matches.sort((a, b) => (a.shapeDistance - b.shapeDistance) || (a.colorDifference - b.colorDifference));
+    res.json({
+      anchor,
+      anchorAspectRatio: target.aspect,
+      imagesCompared: matches.length,
+      problems,
+      top: matches.slice(0, 10)
+    });
+  } catch (err) {
+    console.error("Anchor source search error:", err);
     res.status(500).json({ error: err.message });
   }
 });
