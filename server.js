@@ -1409,11 +1409,11 @@ app.post("/api/valuation_v2", async (req, res) => {
     const cliAbove   = cli > poolMaxCLI;
     const isOutlier  = smiBelow || smiAbove || cliBelow || cliAbove;
 
-    console.log(`v2 Strategic prices: competitive=${competitiveValue.toFixed(2)}, market=${marketValue.toFixed(2)}, premium=${premiumValue.toFixed(2)}`);
+console.log(`v2 Strategic prices: emerging=${emergingValue.toFixed(2)}, confident=${confidentValue.toFixed(2)}, premium=${premiumValue.toFixed(2)}`);
 
     res.json({
       topComps, filterCounts, centralValue, pooledCoV,
-      competitiveValue, marketValue, premiumValue,
+      emergingValue, confidentValue, premiumValue,
       qLow, qQ1, qQ2, qQ3, qHigh,
       smiBelow, smiAbove, cliBelow, cliAbove, isOutlier,
       metadata: { coefficients: db.metadata.coefficients, medium: db.metadata.medium },
