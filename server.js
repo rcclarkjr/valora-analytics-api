@@ -1387,9 +1387,10 @@ app.post("/api/valuation_v2", async (req, res) => {
 
     console.log(`v2 Reconciliation: centralValue=${centralValue.toFixed(2)} (median of ${topComps.length}), CoV10=${pooledCoV.toFixed(4)}, mean10=${poolMean.toFixed(2)}`);
 
-    const premiumValue     = centralValue * (1 + (coef_A * pooledCoV));
-    const marketValue      = centralValue * (1 + (coef_B * pooledCoV));
-    const competitiveValue = centralValue * (1 + (coef_C * pooledCoV));
+    // Rocket Science Book coef_C = Emerging (40th pct, −0.25), coef_B = Confident (60th pct, 0.25), coef_A = Premium (85th pct, 1.04)
+    const premiumValue   = centralValue * (1 + (coef_A * pooledCoV));
+    const confidentValue = centralValue * (1 + (coef_B * pooledCoV));
+    const emergingValue  = centralValue * (1 + (coef_C * pooledCoV));
 
     const qPrice = coef => centralValue * (1 + coef * pooledCoV);
     const qLow   = qPrice(coef_p5);
