@@ -1399,23 +1399,26 @@ app.post("/api/valuation_v2", async (req, res) => {
     const qQ3    = qPrice(coef_p75);
     const qHigh  = qPrice(coef_p95);
 
-    const poolMinSMI = Math.min(...topComps.map(c => c.smi));
-    const poolMaxSMI = Math.max(...topComps.map(c => c.smi));
-    const poolMinCLI = Math.min(...topComps.map(c => c.cli));
-    const poolMaxCLI = Math.max(...topComps.map(c => c.cli));
-    const smiBelow   = smi < poolMinSMI;
-    const smiAbove   = smi > poolMaxSMI;
-    const cliBelow   = cli < poolMinCLI;
-    const cliAbove   = cli > poolMaxCLI;
-    const isOutlier  = smiBelow || smiAbove || cliBelow || cliAbove;
+    const BRACKET_MIN   = 3;
+    const smiCountBelow = topComps.filter(c => c.smi < smi).length;
+    const smiCountAbove = topComps.filter(c => c.smi > smi).length;
+    const cliCountBelow = topComps.filter(c => c.cli < cli).length;
+    const cliCountAbove = topComps.filter(c => c.cli > cli).length;
+    const smiBelow  = smiCountBelow < BRACKET_MIN;
+    const smiAbove  = smiCountAbove < BRACKET_MIN;
+    const cliBelow  = cliCountBelow < BRACKET_MIN;
+    const cliAbove  = cliCountAbove < BRACKET_MIN;
+    const isOutlier = smiBelow || smiAbove || cliBelow || cliAbove;
 
-console.log(`v2 Strategic prices: emerging=${emergingValue.toFixed(2)}, confident=${confidentValue.toFixed(2)}, premium=${premiumValue.toFixed(2)}`);
+    console.log(`v2 Bracketing: SMI below=${smiCountBelow} above=${smiCountAbove}; CLI below=${cliCountBelow} above=${cliCountAbove}`);
+    console.log(`v2 Strategic prices: emerging=${emergingValue.toFixed(2)}, confident=${confidentValue.toFixed(2)}, premium=${premiumValue.toFixed(2)}`);
 
     res.json({
       topComps, filterCounts, centralValue, pooledCoV,
       emergingValue, confidentValue, premiumValue,
       qLow, qQ1, qQ2, qQ3, qHigh,
       smiBelow, smiAbove, cliBelow, cliAbove, isOutlier,
+      smiCountBelow, smiCountAbove, cliCountBelow, cliCountAbove,
       metadata: { coefficients: db.metadata.coefficients, medium: db.metadata.medium },
       ...(skipNarrative ? {} : { aiAnalysis: formatAIAnalysisForReport(aiAnalysis) })
     });
