@@ -1189,7 +1189,7 @@ app.post("/api/valuation_v2", async (req, res) => {
         console.log(`  ${i + 1}. ID=${r.id} WED=${r._wed.toFixed(4)} smi=${r.smi} cli=${r.cli} rid=${r.ri_decimal} ssi=${r.ssi}`);
       });
 
-      pool = scored.slice(0, targetRangeHigh).map(({ _wed, ...r }) => r);
+      pool = scored.slice(0, targetRangeHigh);   // keep _wed: Phase 2 Step 2 uses it to winnow and fill
       console.log(`Phase 1 Step 4 — WED cut: kept ${pool.length} records`);
     }
     filterCounts.push({ label: 'Filtered by SMI, CLI, Subject & Size', count: pool.length });
@@ -1293,7 +1293,11 @@ app.post("/api/valuation_v2", async (req, res) => {
       const netAdjPct = Math.round(((adjPrice / r.price) - 1) * 100);
       console.log(`v2 Comp ${r.id}: aoppsi=${r.aoppsi.toFixed(4)}, mediumAdj=${mediumAdjPPSI.toFixed(4)}, residual=${residualFactor.toFixed(4)}, adjPPSI=${adjPPSI.toFixed(4)}, adjPrice=${adjPrice.toFixed(2)}`);
       return {
-        id: r.id, aop: r.aop, aoppsi: r.aoppsi, appsi: r.appsi, ssi: r.ssi,
+      if (typeof r._wed !== 'number') {
+        throw new Error(`Phase 2: comp ${r.id} is missing its WED score`);
+      }
+      return {
+        id: r.id, wed: r._wed, aop: r.aop, aoppsi: r.aoppsi, appsi: r.appsi, ssi: r.ssi,
         framed: r.framed, smi: r.smi, cli: r.cli, ri_integer: r.ri_integer, ri_decimal: r.ri_decimal,
         medium: r.medium, artistName: r.artistName, title: r.title,
         height: r.height, width: r.width, price: r.price, thumbnailBase64: r.thumbnailBase64,
@@ -1301,73 +1305,54 @@ app.post("/api/valuation_v2", async (req, res) => {
       };
     });
 
-    // ── Phase 2 Step 2 — Similarity scalar → targetQuantity ──────────────────
-    // Medium penalty:
-    //   0   — exact medium match
-    //   0.5 — subject Oil & comp Acrylic, or subject Acrylic & comp Oil
-    //   1   — all other mismatches
-    //
-    // Subject penalty (RI decimal group):
-    //   Group A: 0, 8  (Abstract / Geometric)
-    //   Group B: 1, 2  (Portrait / Figurative)
-    //   Group C: 3, 4, 5 (Landscape / Seascape / Cityscape)
-    //   Group D: 6, 7  (Floral / Still Life)
-    //   Group E: 9     (Animals — isolated)
-    //   0 if same group, 1 if different group
-    //
-    // netAdjPct: z-scored across adjComps, use absolute value
-    //
-    // score = wSimMedium * mediumPenalty
-    //       + wSimSubject * subjectPenalty
-    //       + wSimNetAdj * |z_netAdj|
-    // Lower score = better match. Ties broken by higher appsi.
+    // ── Phase 2 Step 2 — SMI/CLI tolerance passes → targetQuantity ───────────
+    // Pass 1: comps whose SMI AND CLI both exactly match the subject.
+    // Pass 2: comps within ±0.25 on BOTH SMI and CLI.
+    // Pass 3: comps within ±0.50 on BOTH SMI and CLI.
+    // Each pass takes every newly qualifying comp. If that would go past
+    // targetQuantity, the newly qualifying comps are winnowed by WED (closest
+    // first) and selection stops. Comps taken in earlier passes are always kept.
+    // Pass 4: if still short, fill the remainder from the rest of the 40 by WED.
+    const TOLERANCE_PASSES = [0, 0.25, 0.50];
+    const TOL_EPSILON      = 1e-9;   // guards against floating-point error (e.g. 2.3 − 2.2)
+    const byWed            = (a, b) => a.wed - b.wed;
 
-    const riDecimalGroup = dec => {
-      const d = parseInt(dec);
-      if (d === 0 || d === 8) return 'A';
-      if (d === 1 || d === 2) return 'B';
-      if (d === 3 || d === 4 || d === 5) return 'C';
-      if (d === 6 || d === 7) return 'D';
-      if (d === 9) return 'E';
-      throw new Error(`v2 similarity scalar: unrecognized ri_decimal value: ${dec}`);
-    };
+    const selected    = [];
+    const selectedIds = new Set();
 
-    const mediumPenalty = (subjectMedium, compMedium) => {
-      if (subjectMedium === compMedium) return 0;
-      if (
-        (subjectMedium === 'Oil'     && compMedium === 'Acrylic') ||
-        (subjectMedium === 'Acrylic' && compMedium === 'Oil')
-      ) return 0.5;
-      return 1;
-    };
+    for (const tol of TOLERANCE_PASSES) {
+      if (selected.length >= targetQuantity) break;
+      const qualifying = adjComps
+        .filter(c => !selectedIds.has(c.id) &&
+                     Math.abs(c.smi - smi) <= tol + TOL_EPSILON &&
+                     Math.abs(c.cli - cli) <= tol + TOL_EPSILON)
+        .sort(byWed);
+      const taken = qualifying.slice(0, targetQuantity - selected.length);
+      taken.forEach(c => { selected.push(c); selectedIds.add(c.id); });
+      console.log(`v2 Phase 2 Step 2 — tolerance ±${tol.toFixed(2)}: ${qualifying.length} qualified, ${taken.length} taken (total ${selected.length})`);
+    }
 
-    const subjectGroup = riDecimalGroup(subjectRIDecimal);
+    if (selected.length < targetQuantity) {
+      const filled = adjComps
+        .filter(c => !selectedIds.has(c.id))
+        .sort(byWed)
+        .slice(0, targetQuantity - selected.length);
+      filled.forEach(c => { selected.push(c); selectedIds.add(c.id); });
+      console.log(`v2 Phase 2 Step 2 — WED fill: ${filled.length} taken (total ${selected.length})`);
+    }
 
-    const adjValues   = adjComps.map(c => Math.abs(c.netAdjPct));
-    const adjMeanV    = adjValues.reduce((s, v) => s + v, 0) / adjValues.length;
-    const adjStdV     = Math.sqrt(adjValues.reduce((s, v) => s + Math.pow(v - adjMeanV, 2), 0) / adjValues.length);
+    if (selected.length !== targetQuantity) {
+      throw new Error(`Phase 2 selection produced ${selected.length} comps; ${targetQuantity} required.`);
+    }
 
-    const scored = adjComps.map(c => {
-      const mPenalty = mediumPenalty(media, c.medium);
-      const sPenalty = riDecimalGroup(c.ri_decimal) === subjectGroup ? 0 : 1;
-      const zAdj     = adjStdV > 0 ? Math.abs(c.netAdjPct) / adjStdV : 0;
-      const score    = wSimMedium * mPenalty + wSimSubject * sPenalty + wSimNetAdj * zAdj;
-      return { ...c, _score: score };
+    selected.forEach((c, i) => {
+      console.log(`  ${i + 1}. ID=${c.id} smi=${c.smi} cli=${c.cli} WED=${c.wed.toFixed(4)} netAdj=${c.netAdjPct}%`);
     });
 
-    scored.sort((a, b) => a._score !== b._score ? a._score - b._score : b.appsi - a.appsi);
+    filterCounts.push({ label: 'Matched by Skill (SMI) & Career (CLI)', count: selected.length });
 
-    console.log(`v2 Phase 2 Step 2 — Similarity scalar (w_sim_medium=${wSimMedium}, w_sim_subject=${wSimSubject}, w_sim_netadj=${wSimNetAdj}):`);
-    scored.forEach((c, i) => {
-      console.log(`  ${i + 1}. ID=${c.id} score=${c._score.toFixed(4)} medium=${c.medium} rid=${c.ri_decimal} netAdj=${c.netAdjPct}%`);
-    });
-
-    const similarityFiltered = scored.slice(0, targetQuantity).map(({ _score, ...c }) => c);
-    filterCounts.push({ label: 'Filtered by Amount of Adjustment', count: similarityFiltered.length });
-    console.log(`v2 Phase 2 Step 2 — Similarity filter: kept ${similarityFiltered.length} from ${adjComps.length}`);
-
-    const topComps = similarityFiltered.sort((a, b) => a.id - b.id);
-
+    const topComps = selected.sort((a, b) => a.id - b.id);
+	
     // ── Phase 2 Step 5 — CoV10: from final 10 comps ──────────────────────────
     // Used to compute strategic price points — anchored to the actual presented comps.
     const prices10     = topComps.map(c => c.adjPrice);
@@ -1399,11 +1384,24 @@ app.post("/api/valuation_v2", async (req, res) => {
     const qQ3    = qPrice(coef_p75);
     const qHigh  = qPrice(coef_p95);
 
-    const BRACKET_MIN   = 3;
-    const smiCountBelow = topComps.filter(c => c.smi < smi).length;
-    const smiCountAbove = topComps.filter(c => c.smi > smi).length;
-    const cliCountBelow = topComps.filter(c => c.cli < cli).length;
-    const cliCountAbove = topComps.filter(c => c.cli > cli).length;
+    const BRACKET_MIN = 2;
+    const countSides  = (field, subjectValue) => {
+      let below = 0;
+      let above = 0;
+      topComps.forEach(c => {
+        if (Math.abs(c[field] - subjectValue) <= TOL_EPSILON) { below += 0.5; above += 0.5; }
+        else if (c[field] < subjectValue) { below += 1; }
+        else { above += 1; }
+      });
+      return { below, above };
+    };
+    const smiSides      = countSides('smi', smi);
+    const cliSides      = countSides('cli', cli);
+    const smiCountBelow = smiSides.below;
+    const smiCountAbove = smiSides.above;
+    const cliCountBelow = cliSides.below;
+    const cliCountAbove = cliSides.above;
+
     const smiBelow  = smiCountBelow < BRACKET_MIN;
     const smiAbove  = smiCountAbove < BRACKET_MIN;
     const cliBelow  = cliCountBelow < BRACKET_MIN;
