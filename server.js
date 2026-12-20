@@ -1256,7 +1256,7 @@ app.post("/api/valuation_v2", async (req, res) => {
       }
     }
 
-    // ── Phase 2 Step 1 — Price adjustments on all 40 ─────────────────────────
+	// ── Phase 2 Step 1 — Price adjustments on all 40 ─────────────────────────
     const sizeConstant = parseFloat(coefficients['coef_size_constant']);
     const sizeExponent = parseFloat(coefficients['coef_size_exponent']);
     const coef_A       = parseFloat(coefficients['coef_A']);
@@ -1292,7 +1292,6 @@ app.post("/api/valuation_v2", async (req, res) => {
       };
       const netAdjPct = Math.round(((adjPrice / r.price) - 1) * 100);
       console.log(`v2 Comp ${r.id}: aoppsi=${r.aoppsi.toFixed(4)}, mediumAdj=${mediumAdjPPSI.toFixed(4)}, residual=${residualFactor.toFixed(4)}, adjPPSI=${adjPPSI.toFixed(4)}, adjPrice=${adjPrice.toFixed(2)}`);
-      return {
       if (typeof r._wed !== 'number') {
         throw new Error(`Phase 2: comp ${r.id} is missing its WED score`);
       }
