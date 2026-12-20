@@ -1352,31 +1352,33 @@ app.post("/api/valuation_v2", async (req, res) => {
 
     const topComps = selected.sort((a, b) => a.id - b.id);
 	
-    // ── Phase 2 Step 5 — CoV10: from final 10 comps ──────────────────────────
-    // Used to compute strategic price points — anchored to the actual presented comps.
-    const prices10     = topComps.map(c => c.adjPrice);
-    const mean10       = prices10.reduce((s, v) => s + v, 0) / prices10.length;
-    const std10        = Math.sqrt(prices10.reduce((s, v) => s + Math.pow(v - mean10, 2), 0) / (prices10.length - 1));
-    const pooledCoV    = std10 / mean10;
-    const poolMean     = mean10;
-    console.log(`v2 CoV10 (${topComps.length} final comps): mean=${mean10.toFixed(2)}, std=${std10.toFixed(2)}, CoV=${pooledCoV.toFixed(4)}`);
 
-    // ── Reconciliation outputs ────────────────────────────────────────────────
-    const adjPrices    = topComps.map(c => c.adjPrice);
-    const sortedAdj    = [...adjPrices].sort((a, b) => a - b);
-    const mid          = Math.floor(sortedAdj.length / 2);
-    const centralValue = sortedAdj.length % 2 !== 0
-      ? sortedAdj[mid]
-      : (sortedAdj[mid - 1] + sortedAdj[mid]) / 2;
+    // ── Phase 2 Step 5 — Base Price and Price Spread (same as the Book 2 worksheet) ─
+    // Sort the 10 adjusted prices highest to lowest ("Box 1" … "Box 10").
+    // Base Price (central value) = (Box 5 + Box 6) / 2  — the median
+    // Upper Quarter Price = Box 3, Lower Quarter Price = Box 8
+    // Price Spread = (Upper Quarter − Lower Quarter) / 1.31  — estimate of one std dev.
+    // 1.31 is calibrated for exactly 10 comps, so any other count is an error.
+    const SPREAD_DIVISOR = 1.31;
+    if (topComps.length !== 10) {
+      throw new Error(`Price Spread requires exactly 10 comps; got ${topComps.length}.`);
+    }
+    const sortedDesc        = topComps.map(c => c.adjPrice).sort((a, b) => b - a);
+    const upperQuarterPrice = sortedDesc[2];
+    const lowerQuarterPrice = sortedDesc[7];
+    const priceSpread       = (upperQuarterPrice - lowerQuarterPrice) / SPREAD_DIVISOR;
+    const centralValue      = (sortedDesc[4] + sortedDesc[5]) / 2;
 
-    console.log(`v2 Reconciliation: centralValue=${centralValue.toFixed(2)} (median of ${topComps.length}), CoV10=${pooledCoV.toFixed(4)}, mean10=${poolMean.toFixed(2)}`);
+    console.log(`v2 Reconciliation: centralValue=${centralValue.toFixed(2)} (median of 10), upperQuarter=${upperQuarterPrice.toFixed(2)}, lowerQuarter=${lowerQuarterPrice.toFixed(2)}, priceSpread=${priceSpread.toFixed(2)}`);
 
-    // Rocket Science Book coef_C = Emerging (40th pct, −0.25), coef_B = Confident (60th pct, 0.25), coef_A = Premium (85th pct, 1.04)
-    const premiumValue   = centralValue * (1 + (coef_A * pooledCoV));
-    const confidentValue = centralValue * (1 + (coef_B * pooledCoV));
-    const emergingValue  = centralValue * (1 + (coef_C * pooledCoV));
 
-    const qPrice = coef => centralValue * (1 + coef * pooledCoV);
+    const premiumValue   = centralValue + (coef_A * priceSpread);
+    const confidentValue = centralValue + (coef_B * priceSpread);
+    const emergingValue  = centralValue + (coef_C * priceSpread);
+
+    const qPrice = coef => centralValue + (coef * priceSpread);
+	
+	
     const qLow   = qPrice(coef_p5);
     const qQ1    = qPrice(coef_p25);
     const qQ2    = qPrice(coef_p50);
@@ -1411,7 +1413,7 @@ app.post("/api/valuation_v2", async (req, res) => {
     console.log(`v2 Strategic prices: emerging=${emergingValue.toFixed(2)}, confident=${confidentValue.toFixed(2)}, premium=${premiumValue.toFixed(2)}`);
 
     res.json({
-      topComps, filterCounts, centralValue, pooledCoV,
+      topComps, filterCounts, centralValue, priceSpread, upperQuarterPrice, lowerQuarterPrice,
       emergingValue, confidentValue, premiumValue,
       qLow, qQ1, qQ2, qQ3, qHigh,
       smiBelow, smiAbove, cliBelow, cliAbove, isOutlier,
