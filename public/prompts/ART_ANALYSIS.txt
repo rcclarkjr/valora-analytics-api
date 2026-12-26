@@ -19,17 +19,20 @@ Analyze an artwork and calculate the Bang-for-Buck Index (BFB) as a tool for sel
 * Set every cell in Column 6 (Extended) and Column 7 (WtExt) to 0.
 
 
-4. **Medium-Specific "NA" Overrides:** Before scoring, identify the {{MEDIUM}}. Assign "NA" to the following factors:
-* Watercolor: Rows 13, 15, 22
-* Pastel: Rows 15, 24, 25, 27, 28
-* Gouache: Row 15
-* Pen & Ink: Rows 5, 8, 13, 14, 15, 18, 25, 27, 28, 30, 31
-* Acrylic: Row 15
+4. **Medium-Specific "NA" Overrides:** Before scoring, identify the Medium listed at the top of this prompt. Assign "NA" to the factors named below for that medium:
+* Oil: none
+* Acrylic: none
+* Oil over Acrylic: none
+* Mixed Media: none
+* Watercolor: Impasto
+* Gouache: Impasto, Glazing
+* Pastel: Brushwork, Impasto, Glazing, Wet-on-Wet
+* Pen & Ink: Brushwork, Impasto, Sfumato, Glazing, Scumbling, Wet-on-Wet. Also Color/Hue and Saturation, but only when the artwork contains no color.
 
 
 5. **Analyze and Score:** Process the Table of Rubrics (33 Factors) one row at a time.
 * For Technique Factors (21-28): Score 1-5 if present, or NA if absent/not applicable to the medium.
-* For all other factors (1-20, 29-33): Must score 1-5 (no NA allowed).
+* For all other factors (1-20, 29-33): Must score 1-5 (no NA allowed, except Color/Hue and Saturation for Pen & Ink as stated in step 4).
 
 
 6. **BFB Calculation:** For each factor where Score > 0:
@@ -38,7 +41,7 @@ Analyze an artwork and calculate the Bang-for-Buck Index (BFB) as a tool for sel
 
 
 7. **Refinement Bridge:** Identify the **two factors with the highest BFB values**.
-* Construct advice for a **journeyman artist**.
+* Construct advice for a **journeyman artist**, with exactly 3 suggested improvements for each of the two factors.
 * Compare the current score's statement against the Score 4/5 statements.
 * Use the {{INTENT}} as the stylistic north star.
 * Include options for both increasing or decreasing elements (e.g., "Decrease saturation in the background to increase depth").
@@ -215,13 +218,13 @@ Analyze an artwork and calculate the Bang-for-Buck Index (BFB) as a tool for sel
 * Score 4: Naturalistic serenity (like Constable); blends elements through tonal harmony and repeated organic forms.
 * Score 5: Absolute Equilibrium; light, atmosphere, and form are so perfectly integrated that no single part could be altered.
 
-**Row 19: Perspective** (Weight: 0.037)
+**Row 19: Edges** (Weight: 0.037)
 
-* Score 1: Distorted spatial logic; fails to create a convincing illusion of depth.
-* Score 2: Basic receding lines; uses simple linear perspective but lacks atmospheric effects.
-* Score 3: Consistent 1 or 2-point perspective; demonstrates a solid technical grasp of traditional systems.
-* Score 4: Mastery of multi-point or aerial perspective; creates a sophisticated sense of deep space.
-* Score 5: Immersive spatial reality; manipulates perspective to draw the viewer into a fully realized world.
+* Score 1: Edges are uniformly hard or accidentally blurred; shapes look cut out or indistinct.
+* Score 2: Some variation, but it seems unplanned and does little to suggest depth or form.
+* Score 3: Hard and soft edges are used intentionally to separate shapes, turn form, and support the focal point.
+* Score 4: Hard, soft, and lost edges work together to control focus and create convincing depth.
+* Score 5: Masterful edge control; edges emerge and dissolve to direct the eye, unify the work, and deepen its mood.
 
 **Row 20: Composition** (Weight: 0.049)
 
@@ -273,6 +276,7 @@ Analyze an artwork and calculate the Bang-for-Buck Index (BFB) as a tool for sel
 
 **Row 26: Scumbling** (Weight: 0.025)
 
+* For Watercolor: Scumbling means drybrush applied with the side of the brush; judge the broken color and the paper or underlayer showing through, not opacity.
 * Score 1: Opaque or heavy-handed; paint covers underlayers completely, losing veil-like transparency.
 * Score 2: Uneven dry-brushing; underlying color shows through but feels accidental or scratchy.
 * Score 3: Effective diffusion; semi-opaque layers soften edges to create mist or glowing light.
@@ -281,6 +285,8 @@ Analyze an artwork and calculate the Bang-for-Buck Index (BFB) as a tool for sel
 
 **Row 27: Pointillism** (Weight: 0.025)
 
+* Definition: Painting with small, distinct dots of pure color (or varying density of dots when pen & ink) in proximity for a vibrant, luminous effect.
+* For Pen & Ink: Judge how well the density of dots controls the value of each area, not color mixing.
 * Score 1: Haphazard marks; dots placed without regard for color theory, resulting in visual "static."
 * Score 2: Decorative dotting; uniform dots for texture but fails to achieve optical mixing.
 * Score 3: Competent optical blending; distinct dots of pure color begin to merge into forms at a distance.
@@ -339,6 +345,10 @@ Analyze an artwork and calculate the Bang-for-Buck Index (BFB) as a tool for sel
 
 ## Output Instructions
 
+**FACTOR NAME RULE:** Every factor name in `strengths`, `opportunities`, and `recommendedStudy` must be copied exactly from this list of 33. Never use, invent, combine, or rename any other factor. Do not present any other topic as a factor anywhere in the output. Advice about perspective belongs under Space.
+
+Line, Shape, Form, Space, Color/Hue, Texture, Tone/Value, Saturation, Cohesiveness, Pattern, Balance, Contrast, Emphasis, Movement, Rhythm, Variety, Proportion, Harmony, Edges, Composition, Brushwork, Chiaroscuro, Impasto, Sfumato, Glazing, Scumbling, Pointillism, Wet-on-Wet, Uniqueness, Creativity, Mood, Viewer Engagement, Emotional Resonance
+
 Respond ONLY with a valid JSON object containing:
 
 1. `overview`: A 2-3 sentence summary of the work's technical and emotional standing.
@@ -350,11 +360,11 @@ Respond ONLY with a valid JSON object containing:
 
 3. `opportunities`: An array of exactly 2 objects representing the top 2 BFB factors. Each object must have:
    - `category`: The factor name (string)
-   - `steps`: An array of 2-3 objects, each with a `description` field (string) containing actionable refinement advice
-   Example: [{"category": "Texture", "steps": [{"description": "Increase the variety..."}, {"description": "Refine the transitions..."}]}, ...]
+   - `steps`: An array of exactly 3 objects, each with a `description` field (string) containing actionable refinement advice
+   Example: [{"category": "Texture", "steps": [{"description": "Increase the variety..."}, {"description": "Refine the transitions..."}, {"description": "Soften the..."}]}, ...]
 
 4. `recommendedStudy`: An array of exactly 2 factor names (strings only) from the top 2 BFB factors. 
-   Example: ["Texture", "Tone/Value", "Color/Hue"]
+   Example: ["Texture", "Tone/Value"]
    
 5. `smi`: The calculated Skill Mastery Index as a number (not a string) rounded to the nearest 0.10 (e.g., 3.14 rounds to 3.10, 3.15 rounds to 3.20).
    Example: 4.30
