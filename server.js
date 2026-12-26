@@ -17,7 +17,7 @@ const PROGRESS_PATH = path.join(__dirname, 'scraper_output', 'saatchi_progress.j
 const VALID_FACTOR_NAMES = [
   "Line", "Shape", "Form", "Space", "Color/Hue", "Texture", "Tone/Value", 
   "Saturation", "Cohesiveness", "Pattern", "Balance", "Contrast", "Emphasis", 
-  "Movement", "Rhythm", "Variety", "Proportion", "Harmony", "Perspective", 
+  "Movement", "Rhythm", "Variety", "Proportion", "Harmony", "Edges", 
   "Composition", "Brushwork", "Chiaroscuro", "Impasto", "Sfumato", "Glazing", 
   "Scumbling", "Pointillism", "Wet-on-Wet", "Uniqueness", "Creativity", 
   "Mood", "Viewer Engagement", "Emotional Resonance"
@@ -42,7 +42,7 @@ const FACTOR_DEFINITIONS = {
   "Variety": "diversity of elements to maintain interest",
   "Proportion": "size relationships between elements",
   "Harmony": "elements working together in unity",
-  "Perspective": "creating convincing illusion of depth",
+  "Edges": "hard, soft, or lost transitions where one shape meets another",
   "Composition": "structural arrangement of all elements",
   "Brushwork": "stroke quality and paint application",
   "Chiaroscuro": "light and shadow modeling technique",
@@ -50,7 +50,7 @@ const FACTOR_DEFINITIONS = {
   "Sfumato": "soft, blended edge transitions",
   "Glazing": "transparent layering for luminosity",
   "Scumbling": "semi-opaque layering for atmospheric effects",
-  "Pointillism": "optical color mixing using dots",
+  "Pointillism": "painting with small, distinct dots of pure color (or varying density of dots when pen & ink) in proximity for a vibrant, luminous effect",
   "Wet-on-Wet": "blending paint while still wet",
   "Uniqueness": "personal voice and innovative approach",
   "Creativity": "imaginative concept and vision",
@@ -3247,44 +3247,65 @@ app.post("/analyze-art", async (req, res) => {
       return res.status(500).json({ error: { message: "The analysis could not be completed — the AI response was missing required content. Please try again. If this continues, contact support@theartisansascent.com." } });
     }
 
-    if (!parsedAnalysis.recommendedStudy || !Array.isArray(parsedAnalysis.recommendedStudy)) {
-      console.error("AI response missing recommendedStudy array");
-      return res.status(500).json({ error: { message: "The analysis could not be completed — recommended study factors were missing from the AI response. Please try again. If this continues, contact support@theartisansascent.com." } });
+    // The report must contain exactly 2 strengths, 2 opportunities with 3 steps each
+    const countProblems = [];
+    if (!Array.isArray(parsedAnalysis.strengths) || parsedAnalysis.strengths.length !== 2) {
+      countProblems.push("strengths must be an array of exactly 2");
     }
-
-    if (parsedAnalysis.recommendedStudy.length !== 3) {
-      console.warn(`Expected 3 recommended study factors, got ${parsedAnalysis.recommendedStudy.length}`);
-    }
-
-    const invalidFactors = [];
-    parsedAnalysis.recommendedStudy = parsedAnalysis.recommendedStudy.map((study, index) => {
-      if (typeof study === 'string') {
-        const cleanName = study.replace(/^\d+\.\s*/, "").trim();
-        if (VALID_FACTOR_NAMES.includes(cleanName)) {
-          return { factor: cleanName, definition: FACTOR_DEFINITIONS[cleanName] };
-        } else {
-          invalidFactors.push(study);
-          return null;
+    if (!Array.isArray(parsedAnalysis.opportunities) || parsedAnalysis.opportunities.length !== 2) {
+      countProblems.push("opportunities must be an array of exactly 2");
+    } else {
+      parsedAnalysis.opportunities.forEach((opportunity, index) => {
+        if (!opportunity || !Array.isArray(opportunity.steps) || opportunity.steps.length !== 3) {
+          countProblems.push(`opportunities[${index}].steps must be an array of exactly 3`);
+        } else if (opportunity.steps.some(step => !step || typeof step.description !== "string" || step.description.trim() === "")) {
+          countProblems.push(`opportunities[${index}].steps contains a step with no description`);
         }
-      }
-      if (!study || !study.factor) {
-        console.error(`Study item at index ${index} missing factor:`, study);
-        invalidFactors.push(`[Missing factor at index ${index}]`);
-        return null;
-      }
-      const cleanName = study.factor.replace(/^\d+\.\s*/, "").trim();
-      if (VALID_FACTOR_NAMES.includes(cleanName)) {
-        return { factor: cleanName, definition: study.definition || FACTOR_DEFINITIONS[cleanName] };
-      } else {
-        invalidFactors.push(study.factor);
-        return null;
-      }
-    }).filter(Boolean);
+      });
+    }
+    if (countProblems.length > 0) {
+      console.error("AI response has wrong structure:", countProblems);
+      return res.status(500).json({ error: { message: "The analysis could not be completed — the AI response was incomplete. Please try again. If this continues, contact support@theartisansascent.com." } });
+    }
 
+    // Every factor name must be one of the 33 Essential Factors
+    const invalidFactors = [];
+    const checkFactorName = (name, location) => {
+      if (typeof name !== "string") {
+        invalidFactors.push(`${location}: [missing factor name]`);
+        return null;
+      }
+      const cleanName = name.replace(/^\d+\.\s*/, "").trim();
+      if (!VALID_FACTOR_NAMES.includes(cleanName)) {
+        invalidFactors.push(`${location}: ${name}`);
+        return null;
+      }
+      return cleanName;
+    };
+
+    parsedAnalysis.strengths = parsedAnalysis.strengths.map((strength, index) => ({
+      ...strength,
+      title: checkFactorName(strength?.title, `strengths[${index}]`)
+    }));
+    parsedAnalysis.opportunities = parsedAnalysis.opportunities.map((opportunity, index) => ({
+      ...opportunity,
+      category: checkFactorName(opportunity.category, `opportunities[${index}]`)
+    }));
     if (invalidFactors.length > 0) {
       console.error("Invalid factors:", invalidFactors);
-      return res.status(500).json({ error: { message: "The analysis could not be completed — the AI returned unrecognized study factors. Please try again. If this continues, contact support@theartisansascent.com." } });
+      return res.status(500).json({ error: { message: "The analysis could not be completed — the AI returned an unrecognized factor name. Please try again. If this continues, contact support@theartisansascent.com." } });
     }
+
+    if (parsedAnalysis.opportunities[0].category === parsedAnalysis.opportunities[1].category) {
+      console.error("AI returned the same factor for both opportunities:", parsedAnalysis.opportunities[0].category);
+      return res.status(500).json({ error: { message: "The analysis could not be completed — the AI returned the same factor twice. Please try again. If this continues, contact support@theartisansascent.com." } });
+    }
+
+    // Further Study always lists the same 2 factors as Opportunities, with the official definitions
+    const recommendedStudy = parsedAnalysis.opportunities.map(opportunity => ({
+      factor: opportunity.category,
+      definition: FACTOR_DEFINITIONS[opportunity.category]
+    }));
 
     const finalResponse = {
       title: "Analysis: 33 Essential Factors",
@@ -3294,7 +3315,7 @@ app.post("/analyze-art", async (req, res) => {
       overview: parsedAnalysis.overview,
       strengths: parsedAnalysis.strengths,
       opportunities: parsedAnalysis.opportunities,
-      recommendedStudy: parsedAnalysis.recommendedStudy,
+      recommendedStudy: recommendedStudy,
       timestamp: new Date().toISOString()
     };
 
